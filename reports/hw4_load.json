@@ -1,0 +1,350 @@
+{
+  "started_at_utc": "2026-12-06T13:33:04+00:00",
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+  "client_python": "3.14.5",
+  "warmup_s": 2.0,
+  "duration_s": 5.0,
+  "timeout_s": 1,
+  "slo": {
+    "success_rate_min": 0.99,
+    "p95_ms_max": 100
+  },
+  "profiles": [
+    {
+      "mode": "rules",
+      "clients": 1,
+      "runs": [
+        {
+          "elapsed_s": 5.000313,
+          "requests": 6688,
+          "success": 6688,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 1337.52,
+          "p50_ms": 0.656,
+          "p95_ms": 0.866,
+          "p99_ms": 1.852,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.000167,
+          "requests": 7852,
+          "success": 7852,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 1570.35,
+          "p50_ms": 0.613,
+          "p95_ms": 0.696,
+          "p99_ms": 0.882,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.000342,
+          "requests": 7583,
+          "success": 7583,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 1516.5,
+          "p50_ms": 0.622,
+          "p95_ms": 0.739,
+          "p99_ms": 1.323,
+          "passes_slo": true
+        }
+      ]
+    },
+    {
+      "mode": "rules",
+      "clients": 2,
+      "runs": [
+        {
+          "elapsed_s": 5.001088,
+          "requests": 9428,
+          "success": 9428,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 1885.19,
+          "p50_ms": 1.034,
+          "p95_ms": 1.134,
+          "p99_ms": 1.258,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.000926,
+          "requests": 9053,
+          "success": 9053,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 1810.26,
+          "p50_ms": 1.07,
+          "p95_ms": 1.248,
+          "p99_ms": 1.529,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.00088,
+          "requests": 9362,
+          "success": 9362,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 1872.07,
+          "p50_ms": 1.045,
+          "p95_ms": 1.175,
+          "p99_ms": 1.314,
+          "passes_slo": true
+        }
+      ]
+    },
+    {
+      "mode": "rules",
+      "clients": 4,
+      "runs": [
+        {
+          "elapsed_s": 5.002006,
+          "requests": 8811,
+          "success": 8811,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 1761.49,
+          "p50_ms": 2.099,
+          "p95_ms": 3.848,
+          "p99_ms": 5.599,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.001794,
+          "requests": 9073,
+          "success": 9073,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 1813.95,
+          "p50_ms": 2.07,
+          "p95_ms": 3.835,
+          "p99_ms": 5.151,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.002116,
+          "requests": 9474,
+          "success": 9474,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 1894.0,
+          "p50_ms": 2.044,
+          "p95_ms": 3.644,
+          "p99_ms": 4.8,
+          "passes_slo": true
+        }
+      ]
+    },
+    {
+      "mode": "rules",
+      "clients": 8,
+      "runs": [
+        {
+          "elapsed_s": 5.004527,
+          "requests": 9271,
+          "success": 9271,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 1852.52,
+          "p50_ms": 3.969,
+          "p95_ms": 8.264,
+          "p99_ms": 10.86,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.004078,
+          "requests": 9308,
+          "success": 9308,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 1860.08,
+          "p50_ms": 3.933,
+          "p95_ms": 8.234,
+          "p99_ms": 10.879,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.004041,
+          "requests": 9614,
+          "success": 9614,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 1921.25,
+          "p50_ms": 3.712,
+          "p95_ms": 7.804,
+          "p99_ms": 10.425,
+          "passes_slo": true
+        }
+      ]
+    },
+    {
+      "mode": "replay",
+      "clients": 1,
+      "runs": [
+        {
+          "elapsed_s": 5.000174,
+          "requests": 31032,
+          "success": 31032,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 6206.18,
+          "p50_ms": 0.15,
+          "p95_ms": 0.183,
+          "p99_ms": 0.212,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.000207,
+          "requests": 31516,
+          "success": 31516,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 6302.94,
+          "p50_ms": 0.15,
+          "p95_ms": 0.182,
+          "p99_ms": 0.209,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.000243,
+          "requests": 28003,
+          "success": 28003,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 5600.33,
+          "p50_ms": 0.167,
+          "p95_ms": 0.209,
+          "p99_ms": 0.23,
+          "passes_slo": true
+        }
+      ]
+    },
+    {
+      "mode": "replay",
+      "clients": 2,
+      "runs": [
+        {
+          "elapsed_s": 5.036357,
+          "requests": 40203,
+          "success": 40203,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 7982.56,
+          "p50_ms": 0.209,
+          "p95_ms": 0.387,
+          "p99_ms": 0.638,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.000313,
+          "requests": 46327,
+          "success": 46327,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 9264.82,
+          "p50_ms": 0.196,
+          "p95_ms": 0.279,
+          "p99_ms": 0.428,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.000322,
+          "requests": 48646,
+          "success": 48646,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 9728.57,
+          "p50_ms": 0.194,
+          "p95_ms": 0.238,
+          "p99_ms": 0.292,
+          "passes_slo": true
+        }
+      ]
+    },
+    {
+      "mode": "replay",
+      "clients": 4,
+      "runs": [
+        {
+          "elapsed_s": 5.00051,
+          "requests": 42887,
+          "success": 42887,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 8576.53,
+          "p50_ms": 0.422,
+          "p95_ms": 0.671,
+          "p99_ms": 0.83,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.000605,
+          "requests": 43703,
+          "success": 43703,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 8739.54,
+          "p50_ms": 0.425,
+          "p95_ms": 0.681,
+          "p99_ms": 0.889,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.000505,
+          "requests": 43647,
+          "success": 43647,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 8728.52,
+          "p50_ms": 0.431,
+          "p95_ms": 0.68,
+          "p99_ms": 0.824,
+          "passes_slo": true
+        }
+      ]
+    },
+    {
+      "mode": "replay",
+      "clients": 8,
+      "runs": [
+        {
+          "elapsed_s": 5.00102,
+          "requests": 40644,
+          "success": 40644,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 8127.14,
+          "p50_ms": 0.93,
+          "p95_ms": 1.612,
+          "p99_ms": 1.989,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.000973,
+          "requests": 40218,
+          "success": 40218,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 8042.04,
+          "p50_ms": 0.942,
+          "p95_ms": 1.602,
+          "p99_ms": 1.967,
+          "passes_slo": true
+        },
+        {
+          "elapsed_s": 5.001191,
+          "requests": 39956,
+          "success": 39956,
+          "errors": {},
+          "success_rate": 1.0,
+          "successful_rps": 7989.3,
+          "p50_ms": 0.944,
+          "p95_ms": 1.633,
+          "p99_ms": 2.049,
+          "passes_slo": true
+        }
+      ]
+    }
+  ]
+}
