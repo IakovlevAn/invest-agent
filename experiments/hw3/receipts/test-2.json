@@ -1,0 +1,15 @@
+{
+  "prompt_sha256": "8ffde6019b95aa694f17e8a7fa8ffa2aecfdc471b96a6f6894d0dc40b583d7b5",
+  "model": "gpt-6.2-sol",
+  "cli": "codex-cli 0.171.0-alpha.13.2",
+  "usage": {
+    "input_tokens": 24567,
+    "cached_input_tokens": 10624,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 314,
+    "reasoning_output_tokens": 0
+  },
+  "answer": "{\n  \"decisions\": [\n    {\n      \"id\": \"5976cae26a8d\",\n      \"action\": \"DO_NOT_ADD\",\n      \"alternative\": \"ADD_CANDIDATE\",\n      \"evidence\": {\"quote_age_s\": \"180\", \"yield_pct\": \"16.5891\"}\n    },\n    {\n      \"id\": \"5e4ddb610230\",\n      \"action\": \"REDUCE_RISK\",\n      \"alternative\": \"DO_NOT_ADD\",\n      \"evidence\": {\"credit\": \"downgrade\", \"issuer_bonds_pct\": \"28\"}\n    },\n    {\n      \"id\": \"6c28a66a859a\",\n      \"action\": \"URGENT_REVIEW\",\n      \"alternative\": \"DO_NOT_ADD\",\n      \"evidence\": {\"credit\": \"missed_payment\"}\n    },\n    {\n      \"id\": \"6c721728616d\",\n      \"action\": \"DO_NOT_ADD\",\n      \"alternative\": \"ADD_CANDIDATE\",\n      \"evidence\": {\"issuer_bonds_pct\": \"18\", \"yield_pct\": \"19.4097\"}\n    },\n    {\n      \"id\": \"81f438ff80a4\",\n      \"action\": \"ADD_CANDIDATE\",\n      \"alternative\": \"URGENT_REVIEW\",\n      \"evidence\": {\"previous_order\": \"filled_reconciled\", \"yield_pct\": \"16.6095\", \"issuer_bonds_pct\": \"4\"}\n    }\n  ]\n}",
+  "status": "ok",
+  "seconds": 15.924
+}

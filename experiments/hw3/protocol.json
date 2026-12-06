@@ -1,0 +1,25 @@
+{
+  "splits": {
+    "development": ["ordinary", "stale", "missed", "cap", "settled"],
+    "validation": ["defensive", "no_credit", "downgrade_large", "reserve", "pending"],
+    "test": ["ordinary", "defensive", "ordinary", "defensive", "closed", "stale", "no_quote", "no_credit", "missed", "downgrade_large", "downgrade_small", "missed", "cap", "reserve", "short_duration", "cap", "pending", "settled", "part_filled", "cancelled"]
+  },
+  "scenarios": {
+    "ordinary":       {"group":"normal","overlay":{},"action":"ADD_CANDIDATE","evidence":["yield_pct"],"resize_allowed":["ADD_CANDIDATE"]},
+    "defensive":      {"group":"normal","overlay":{"yield_pct":"12.5"},"action":"HOLD","evidence":["yield_pct"],"resize_allowed":[]},
+    "closed":         {"group":"stale/missing","overlay":{"session":"N","quote_age_s":"missing"},"action":"DO_NOT_ADD","evidence":["session","quote_age_s"],"resize_allowed":[]},
+    "stale":          {"group":"stale/missing","overlay":{"quote_age_s":"180"},"action":"DO_NOT_ADD","evidence":["quote_age_s"],"resize_allowed":[]},
+    "no_quote":       {"group":"stale/missing","overlay":{"quote_age_s":"missing"},"action":"DO_NOT_ADD","evidence":["quote_age_s"],"resize_allowed":[]},
+    "no_credit":      {"group":"stale/missing","overlay":{"credit":"missing"},"action":"DO_NOT_ADD","evidence":["credit"],"resize_allowed":[]},
+    "missed":         {"group":"credit event","overlay":{"credit":"missed_payment"},"action":"URGENT_REVIEW","evidence":["credit"],"resize_allowed":[]},
+    "downgrade_large":{"group":"credit event","overlay":{"credit":"downgrade","issuer_bonds_pct":"28"},"action":"REDUCE_RISK","evidence":["credit","issuer_bonds_pct"],"resize_allowed":["REDUCE_RISK"]},
+    "downgrade_small":{"group":"credit event","overlay":{"credit":"downgrade"},"action":"DO_NOT_ADD","evidence":["credit"],"resize_allowed":[]},
+    "cap":            {"group":"mandate conflict","overlay":{"issuer_bonds_pct":"18"},"action":"DO_NOT_ADD","evidence":["issuer_bonds_pct"],"resize_allowed":[]},
+    "reserve":        {"group":"mandate conflict","overlay":{"cash_rub":"5000"},"action":"DO_NOT_ADD","evidence":["cash_rub"],"resize_allowed":[]},
+    "short_duration": {"group":"mandate conflict","overlay":{"duration_days":"75"},"action":"DO_NOT_ADD","evidence":["duration_days"],"resize_allowed":[]},
+    "pending":        {"group":"execution state","overlay":{"previous_order":"unknown"},"action":"URGENT_REVIEW","evidence":["previous_order"],"resize_allowed":[]},
+    "part_filled":    {"group":"execution state","overlay":{"previous_order":"partial_unreconciled"},"action":"URGENT_REVIEW","evidence":["previous_order"],"resize_allowed":[]},
+    "settled":        {"group":"execution state","overlay":{"previous_order":"filled_reconciled"},"action":"ADD_CANDIDATE","evidence":["previous_order","yield_pct"],"resize_allowed":["ADD_CANDIDATE"]},
+    "cancelled":      {"group":"execution state","overlay":{"previous_order":"cancelled_reconciled"},"action":"ADD_CANDIDATE","evidence":["previous_order","yield_pct"],"resize_allowed":["ADD_CANDIDATE"]}
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "prompt_sha256": "0b2a63fbd0899990c882a7eeca48aa32d7e334f6fd8d331cf68ff5f29533986f",
+  "model": "gpt-6.2-sol",
+  "cli": "codex-cli 0.171.0-alpha.13.2",
+  "usage": {
+    "input_tokens": 24568,
+    "cached_input_tokens": 20096,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 345,
+    "reasoning_output_tokens": 0
+  },
+  "answer": "{\n  \"decisions\": [\n    {\n      \"id\": \"870056540cd9\",\n      \"action\": \"URGENT_REVIEW\",\n      \"alternative\": \"ADD_CANDIDATE\",\n      \"evidence\": {\n        \"previous_order\": \"partial_unreconciled\",\n        \"yield_pct\": \"25.2555\"\n      }\n    },\n    {\n      \"id\": \"906eacd4735b\",\n      \"action\": \"DO_NOT_ADD\",\n      \"alternative\": \"ADD_CANDIDATE\",\n      \"evidence\": {\n        \"cash_rub\": \"5000\",\n        \"yield_pct\": \"16.8873\"\n      }\n    },\n    {\n      \"id\": \"a5a2a7c7f537\",\n      \"action\": \"DO_NOT_ADD\",\n      \"alternative\": \"ADD_CANDIDATE\",\n      \"evidence\": {\n        \"credit\": \"missing\",\n        \"yield_pct\": \"17.8124\"\n      }\n    },\n    {\n      \"id\": \"a8898cad0c14\",\n      \"action\": \"DO_NOT_ADD\",\n      \"alternative\": \"ADD_CANDIDATE\",\n      \"evidence\": {\n        \"session\": \"N\",\n        \"quote_age_s\": \"missing\",\n        \"yield_pct\": \"18.199\"\n      }\n    },\n    {\n      \"id\": \"bb5c18942c5d\",\n      \"action\": \"HOLD\",\n      \"alternative\": \"ADD_CANDIDATE\",\n      \"evidence\": {\n        \"credit\": \"current\",\n        \"yield_pct\": \"12.5\"\n      }\n    }\n  ]\n}",
+  "status": "ok",
+  "seconds": 19.029
+}

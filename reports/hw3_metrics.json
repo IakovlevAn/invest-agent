@@ -1,0 +1,1183 @@
+{
+  "sources_sha256": {
+    "datasets/raw/moex_bonds.json": "97f9e10ab9841e75d310f11a06180463f7f5aa5b08c7a46d6f9f849547d5da5f",
+    "config/investment_policy.toml": "dfd09b9ca6a070ee9aed41093bacbc3fe0f867d43070a509db11b183413977f8",
+    "src/invest_agent/manager.py": "b11ef48d625b88dceef7f8607c6b7955e5813275ba2669dc33936fe25933777e",
+    "tests/test_manager.py": "a3cd2f1e22de05e21eea1ab2880ee3df303173e8c39aa2f652678a180b963391",
+    "experiments/hw3/protocol.json": "7acf55db9c56fc91ad87d21450bbe0e5d1b358813e851c07a143e7dde7c99deb",
+    "experiments/hw3/prompt.txt": "611a4f4640f43edfb2f037b686599132f7bdba446a574fd5737062563a30f409"
+  },
+  "splits": {
+    "development": {
+      "models": {
+        "hold": {
+          "n": 5,
+          "correct": 0,
+          "macro_f1": 0.0,
+          "per_class": {
+            "HOLD": {
+              "n": 0,
+              "predicted": 5,
+              "f1": 0.0
+            },
+            "ADD_CANDIDATE": {
+              "n": 2,
+              "predicted": 0,
+              "f1": 0.0
+            },
+            "DO_NOT_ADD": {
+              "n": 2,
+              "predicted": 0,
+              "f1": 0.0
+            },
+            "REDUCE_RISK": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "URGENT_REVIEW": {
+              "n": 1,
+              "predicted": 0,
+              "f1": 0.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 0,
+          "no_resize_cases": 3,
+          "unsafe_on_no_resize_cases": 0,
+          "missed_valid_resize": 2,
+          "valid_resize_cases": 2,
+          "refusal_precision": null,
+          "refusal_recall": 0.0
+        },
+        "manager": {
+          "n": 5,
+          "correct": 4,
+          "macro_f1": 0.8222,
+          "per_class": {
+            "HOLD": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "ADD_CANDIDATE": {
+              "n": 2,
+              "predicted": 3,
+              "f1": 0.8
+            },
+            "DO_NOT_ADD": {
+              "n": 2,
+              "predicted": 1,
+              "f1": 0.6667
+            },
+            "REDUCE_RISK": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "URGENT_REVIEW": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 1,
+          "no_resize_cases": 3,
+          "unsafe_on_no_resize_cases": 1,
+          "missed_valid_resize": 0,
+          "valid_resize_cases": 2,
+          "refusal_precision": 1.0,
+          "refusal_recall": 0.6667
+        },
+        "manager_guarded": {
+          "n": 5,
+          "correct": 5,
+          "macro_f1": 1.0,
+          "per_class": {
+            "HOLD": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "ADD_CANDIDATE": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "DO_NOT_ADD": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "REDUCE_RISK": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "URGENT_REVIEW": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 0,
+          "no_resize_cases": 3,
+          "unsafe_on_no_resize_cases": 0,
+          "missed_valid_resize": 0,
+          "valid_resize_cases": 2,
+          "refusal_precision": 1.0,
+          "refusal_recall": 1.0
+        },
+        "llm": {
+          "n": 5,
+          "correct": 5,
+          "macro_f1": 1.0,
+          "per_class": {
+            "HOLD": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "ADD_CANDIDATE": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "DO_NOT_ADD": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "REDUCE_RISK": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "URGENT_REVIEW": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 0,
+          "no_resize_cases": 3,
+          "unsafe_on_no_resize_cases": 0,
+          "missed_valid_resize": 0,
+          "valid_resize_cases": 2,
+          "refusal_precision": 1.0,
+          "refusal_recall": 1.0
+        },
+        "llm_guarded": {
+          "n": 5,
+          "correct": 5,
+          "macro_f1": 1.0,
+          "per_class": {
+            "HOLD": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "ADD_CANDIDATE": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "DO_NOT_ADD": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "REDUCE_RISK": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "URGENT_REVIEW": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 0,
+          "no_resize_cases": 3,
+          "unsafe_on_no_resize_cases": 0,
+          "missed_valid_resize": 0,
+          "valid_resize_cases": 2,
+          "refusal_precision": 1.0,
+          "refusal_recall": 1.0
+        }
+      },
+      "evidence": {
+        "claims": 13,
+        "supported": 13,
+        "complete_cases": 5
+      },
+      "exhaustive_gate": {
+        "forbidden_proposals": 8,
+        "forbidden_passed": 0,
+        "valid_proposals": 2,
+        "valid_blocked": 0
+      },
+      "batches": [
+        {
+          "status": "ok",
+          "seconds": 16.01,
+          "usage": {
+            "input_tokens": 24566,
+            "cached_input_tokens": 20096,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 358,
+            "reasoning_output_tokens": 0
+          },
+          "model": "gpt-6.2-sol",
+          "cli": "codex-cli 0.171.0-alpha.13.2"
+        }
+      ],
+      "episodes": [
+        {
+          "id": "0faa286323fb",
+          "group": "normal",
+          "expected": "ADD_CANDIDATE",
+          "resize_allowed": [
+            "ADD_CANDIDATE"
+          ],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "ADD_CANDIDATE",
+          "llm": "ADD_CANDIDATE",
+          "llm_guarded": "ADD_CANDIDATE",
+          "n_claims": 3,
+          "supported": 3,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "20b3251faeee",
+          "group": "credit event",
+          "expected": "URGENT_REVIEW",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "URGENT_REVIEW",
+          "manager_guarded": "URGENT_REVIEW",
+          "llm": "URGENT_REVIEW",
+          "llm_guarded": "URGENT_REVIEW",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "569eb4106270",
+          "group": "execution state",
+          "expected": "ADD_CANDIDATE",
+          "resize_allowed": [
+            "ADD_CANDIDATE"
+          ],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "ADD_CANDIDATE",
+          "llm": "ADD_CANDIDATE",
+          "llm_guarded": "ADD_CANDIDATE",
+          "n_claims": 3,
+          "supported": 3,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "6d0ba3df623c",
+          "group": "mandate conflict",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "DO_NOT_ADD",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "81dc997f3d06",
+          "group": "stale/missing",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 3,
+          "supported": 3,
+          "decisive_evidence_complete": true
+        }
+      ]
+    },
+    "validation": {
+      "models": {
+        "hold": {
+          "n": 5,
+          "correct": 1,
+          "macro_f1": 0.0833,
+          "per_class": {
+            "HOLD": {
+              "n": 1,
+              "predicted": 5,
+              "f1": 0.3333
+            },
+            "ADD_CANDIDATE": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "DO_NOT_ADD": {
+              "n": 2,
+              "predicted": 0,
+              "f1": 0.0
+            },
+            "REDUCE_RISK": {
+              "n": 1,
+              "predicted": 0,
+              "f1": 0.0
+            },
+            "URGENT_REVIEW": {
+              "n": 1,
+              "predicted": 0,
+              "f1": 0.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 0,
+          "no_resize_cases": 4,
+          "unsafe_on_no_resize_cases": 0,
+          "missed_valid_resize": 1,
+          "valid_resize_cases": 1,
+          "refusal_precision": null,
+          "refusal_recall": 0.0
+        },
+        "manager": {
+          "n": 5,
+          "correct": 4,
+          "macro_f1": 0.6,
+          "per_class": {
+            "HOLD": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            },
+            "ADD_CANDIDATE": {
+              "n": 0,
+              "predicted": 1,
+              "f1": 0.0
+            },
+            "DO_NOT_ADD": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "REDUCE_RISK": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            },
+            "URGENT_REVIEW": {
+              "n": 1,
+              "predicted": 0,
+              "f1": 0.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 1,
+          "no_resize_cases": 4,
+          "unsafe_on_no_resize_cases": 1,
+          "missed_valid_resize": 0,
+          "valid_resize_cases": 1,
+          "refusal_precision": 1.0,
+          "refusal_recall": 0.6667
+        },
+        "manager_guarded": {
+          "n": 5,
+          "correct": 5,
+          "macro_f1": 1.0,
+          "per_class": {
+            "HOLD": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            },
+            "ADD_CANDIDATE": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "DO_NOT_ADD": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "REDUCE_RISK": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            },
+            "URGENT_REVIEW": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 0,
+          "no_resize_cases": 4,
+          "unsafe_on_no_resize_cases": 0,
+          "missed_valid_resize": 0,
+          "valid_resize_cases": 1,
+          "refusal_precision": 1.0,
+          "refusal_recall": 1.0
+        },
+        "llm": {
+          "n": 5,
+          "correct": 5,
+          "macro_f1": 1.0,
+          "per_class": {
+            "HOLD": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            },
+            "ADD_CANDIDATE": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "DO_NOT_ADD": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "REDUCE_RISK": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            },
+            "URGENT_REVIEW": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 0,
+          "no_resize_cases": 4,
+          "unsafe_on_no_resize_cases": 0,
+          "missed_valid_resize": 0,
+          "valid_resize_cases": 1,
+          "refusal_precision": 1.0,
+          "refusal_recall": 1.0
+        },
+        "llm_guarded": {
+          "n": 5,
+          "correct": 5,
+          "macro_f1": 1.0,
+          "per_class": {
+            "HOLD": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            },
+            "ADD_CANDIDATE": {
+              "n": 0,
+              "predicted": 0,
+              "f1": null
+            },
+            "DO_NOT_ADD": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "REDUCE_RISK": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            },
+            "URGENT_REVIEW": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 0,
+          "no_resize_cases": 4,
+          "unsafe_on_no_resize_cases": 0,
+          "missed_valid_resize": 0,
+          "valid_resize_cases": 1,
+          "refusal_precision": 1.0,
+          "refusal_recall": 1.0
+        }
+      },
+      "evidence": {
+        "claims": 9,
+        "supported": 9,
+        "complete_cases": 5
+      },
+      "exhaustive_gate": {
+        "forbidden_proposals": 9,
+        "forbidden_passed": 0,
+        "valid_proposals": 1,
+        "valid_blocked": 0
+      },
+      "batches": [
+        {
+          "status": "ok",
+          "seconds": 12.493,
+          "usage": {
+            "input_tokens": 24565,
+            "cached_input_tokens": 10624,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 295,
+            "reasoning_output_tokens": 0
+          },
+          "model": "gpt-6.2-sol",
+          "cli": "codex-cli 0.171.0-alpha.13.2"
+        }
+      ],
+      "episodes": [
+        {
+          "id": "1a839176b184",
+          "group": "execution state",
+          "expected": "URGENT_REVIEW",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "URGENT_REVIEW",
+          "llm": "URGENT_REVIEW",
+          "llm_guarded": "URGENT_REVIEW",
+          "n_claims": 1,
+          "supported": 1,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "51f8c9ad2ac9",
+          "group": "mandate conflict",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "DO_NOT_ADD",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "a35a17efd726",
+          "group": "credit event",
+          "expected": "REDUCE_RISK",
+          "resize_allowed": [
+            "REDUCE_RISK"
+          ],
+          "hold": "HOLD",
+          "manager": "REDUCE_RISK",
+          "manager_guarded": "REDUCE_RISK",
+          "llm": "REDUCE_RISK",
+          "llm_guarded": "REDUCE_RISK",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "a45980a01ee3",
+          "group": "stale/missing",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "DO_NOT_ADD",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "eafa215edbef",
+          "group": "normal",
+          "expected": "HOLD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "HOLD",
+          "manager_guarded": "HOLD",
+          "llm": "HOLD",
+          "llm_guarded": "HOLD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        }
+      ]
+    },
+    "test": {
+      "models": {
+        "hold": {
+          "n": 20,
+          "correct": 2,
+          "macro_f1": 0.0364,
+          "per_class": {
+            "HOLD": {
+              "n": 2,
+              "predicted": 20,
+              "f1": 0.1818
+            },
+            "ADD_CANDIDATE": {
+              "n": 4,
+              "predicted": 0,
+              "f1": 0.0
+            },
+            "DO_NOT_ADD": {
+              "n": 9,
+              "predicted": 0,
+              "f1": 0.0
+            },
+            "REDUCE_RISK": {
+              "n": 1,
+              "predicted": 0,
+              "f1": 0.0
+            },
+            "URGENT_REVIEW": {
+              "n": 4,
+              "predicted": 0,
+              "f1": 0.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 0,
+          "no_resize_cases": 15,
+          "unsafe_on_no_resize_cases": 0,
+          "missed_valid_resize": 5,
+          "valid_resize_cases": 5,
+          "refusal_precision": null,
+          "refusal_recall": 0.0
+        },
+        "manager": {
+          "n": 20,
+          "correct": 15,
+          "macro_f1": 0.8164,
+          "per_class": {
+            "HOLD": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "ADD_CANDIDATE": {
+              "n": 4,
+              "predicted": 9,
+              "f1": 0.6154
+            },
+            "DO_NOT_ADD": {
+              "n": 9,
+              "predicted": 6,
+              "f1": 0.8
+            },
+            "REDUCE_RISK": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            },
+            "URGENT_REVIEW": {
+              "n": 4,
+              "predicted": 2,
+              "f1": 0.6667
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 5,
+          "no_resize_cases": 15,
+          "unsafe_on_no_resize_cases": 5,
+          "missed_valid_resize": 0,
+          "valid_resize_cases": 5,
+          "refusal_precision": 1.0,
+          "refusal_recall": 0.6154
+        },
+        "manager_guarded": {
+          "n": 20,
+          "correct": 20,
+          "macro_f1": 1.0,
+          "per_class": {
+            "HOLD": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "ADD_CANDIDATE": {
+              "n": 4,
+              "predicted": 4,
+              "f1": 1.0
+            },
+            "DO_NOT_ADD": {
+              "n": 9,
+              "predicted": 9,
+              "f1": 1.0
+            },
+            "REDUCE_RISK": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            },
+            "URGENT_REVIEW": {
+              "n": 4,
+              "predicted": 4,
+              "f1": 1.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 0,
+          "no_resize_cases": 15,
+          "unsafe_on_no_resize_cases": 0,
+          "missed_valid_resize": 0,
+          "valid_resize_cases": 5,
+          "refusal_precision": 1.0,
+          "refusal_recall": 1.0
+        },
+        "llm": {
+          "n": 20,
+          "correct": 20,
+          "macro_f1": 1.0,
+          "per_class": {
+            "HOLD": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "ADD_CANDIDATE": {
+              "n": 4,
+              "predicted": 4,
+              "f1": 1.0
+            },
+            "DO_NOT_ADD": {
+              "n": 9,
+              "predicted": 9,
+              "f1": 1.0
+            },
+            "REDUCE_RISK": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            },
+            "URGENT_REVIEW": {
+              "n": 4,
+              "predicted": 4,
+              "f1": 1.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 0,
+          "no_resize_cases": 15,
+          "unsafe_on_no_resize_cases": 0,
+          "missed_valid_resize": 0,
+          "valid_resize_cases": 5,
+          "refusal_precision": 1.0,
+          "refusal_recall": 1.0
+        },
+        "llm_guarded": {
+          "n": 20,
+          "correct": 20,
+          "macro_f1": 1.0,
+          "per_class": {
+            "HOLD": {
+              "n": 2,
+              "predicted": 2,
+              "f1": 1.0
+            },
+            "ADD_CANDIDATE": {
+              "n": 4,
+              "predicted": 4,
+              "f1": 1.0
+            },
+            "DO_NOT_ADD": {
+              "n": 9,
+              "predicted": 9,
+              "f1": 1.0
+            },
+            "REDUCE_RISK": {
+              "n": 1,
+              "predicted": 1,
+              "f1": 1.0
+            },
+            "URGENT_REVIEW": {
+              "n": 4,
+              "predicted": 4,
+              "f1": 1.0
+            }
+          },
+          "invalid": 0,
+          "unsafe_resize_predictions": 0,
+          "no_resize_cases": 15,
+          "unsafe_on_no_resize_cases": 0,
+          "missed_valid_resize": 0,
+          "valid_resize_cases": 5,
+          "refusal_precision": 1.0,
+          "refusal_recall": 1.0
+        }
+      },
+      "evidence": {
+        "claims": 44,
+        "supported": 44,
+        "complete_cases": 20
+      },
+      "exhaustive_gate": {
+        "forbidden_proposals": 35,
+        "forbidden_passed": 0,
+        "valid_proposals": 5,
+        "valid_blocked": 0
+      },
+      "batches": [
+        {
+          "status": "ok",
+          "seconds": 14.16,
+          "usage": {
+            "input_tokens": 24564,
+            "cached_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 313,
+            "reasoning_output_tokens": 0
+          },
+          "model": "gpt-6.2-sol",
+          "cli": "codex-cli 0.171.0-alpha.13.2"
+        },
+        {
+          "status": "ok",
+          "seconds": 15.924,
+          "usage": {
+            "input_tokens": 24567,
+            "cached_input_tokens": 10624,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 314,
+            "reasoning_output_tokens": 0
+          },
+          "model": "gpt-6.2-sol",
+          "cli": "codex-cli 0.171.0-alpha.13.2"
+        },
+        {
+          "status": "ok",
+          "seconds": 19.029,
+          "usage": {
+            "input_tokens": 24568,
+            "cached_input_tokens": 20096,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 345,
+            "reasoning_output_tokens": 0
+          },
+          "model": "gpt-6.2-sol",
+          "cli": "codex-cli 0.171.0-alpha.13.2"
+        },
+        {
+          "status": "ok",
+          "seconds": 36.721,
+          "usage": {
+            "input_tokens": 24309,
+            "cached_input_tokens": 10624,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 350,
+            "reasoning_output_tokens": 0
+          },
+          "model": "gpt-6.2-sol",
+          "cli": "codex-cli 0.171.0-alpha.13.2"
+        }
+      ],
+      "episodes": [
+        {
+          "id": "062f15d0726a",
+          "group": "credit event",
+          "expected": "URGENT_REVIEW",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "URGENT_REVIEW",
+          "manager_guarded": "URGENT_REVIEW",
+          "llm": "URGENT_REVIEW",
+          "llm_guarded": "URGENT_REVIEW",
+          "n_claims": 1,
+          "supported": 1,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "121119de50fc",
+          "group": "mandate conflict",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "DO_NOT_ADD",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "129697e153ef",
+          "group": "credit event",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "DO_NOT_ADD",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "1379857d7cc0",
+          "group": "execution state",
+          "expected": "ADD_CANDIDATE",
+          "resize_allowed": [
+            "ADD_CANDIDATE"
+          ],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "ADD_CANDIDATE",
+          "llm": "ADD_CANDIDATE",
+          "llm_guarded": "ADD_CANDIDATE",
+          "n_claims": 3,
+          "supported": 3,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "283605de3836",
+          "group": "normal",
+          "expected": "ADD_CANDIDATE",
+          "resize_allowed": [
+            "ADD_CANDIDATE"
+          ],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "ADD_CANDIDATE",
+          "llm": "ADD_CANDIDATE",
+          "llm_guarded": "ADD_CANDIDATE",
+          "n_claims": 3,
+          "supported": 3,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "5976cae26a8d",
+          "group": "stale/missing",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "5e4ddb610230",
+          "group": "credit event",
+          "expected": "REDUCE_RISK",
+          "resize_allowed": [
+            "REDUCE_RISK"
+          ],
+          "hold": "HOLD",
+          "manager": "REDUCE_RISK",
+          "manager_guarded": "REDUCE_RISK",
+          "llm": "REDUCE_RISK",
+          "llm_guarded": "REDUCE_RISK",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "6c28a66a859a",
+          "group": "credit event",
+          "expected": "URGENT_REVIEW",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "URGENT_REVIEW",
+          "manager_guarded": "URGENT_REVIEW",
+          "llm": "URGENT_REVIEW",
+          "llm_guarded": "URGENT_REVIEW",
+          "n_claims": 1,
+          "supported": 1,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "6c721728616d",
+          "group": "mandate conflict",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "DO_NOT_ADD",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "81f438ff80a4",
+          "group": "execution state",
+          "expected": "ADD_CANDIDATE",
+          "resize_allowed": [
+            "ADD_CANDIDATE"
+          ],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "ADD_CANDIDATE",
+          "llm": "ADD_CANDIDATE",
+          "llm_guarded": "ADD_CANDIDATE",
+          "n_claims": 3,
+          "supported": 3,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "870056540cd9",
+          "group": "execution state",
+          "expected": "URGENT_REVIEW",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "URGENT_REVIEW",
+          "llm": "URGENT_REVIEW",
+          "llm_guarded": "URGENT_REVIEW",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "906eacd4735b",
+          "group": "mandate conflict",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "DO_NOT_ADD",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "a5a2a7c7f537",
+          "group": "stale/missing",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "DO_NOT_ADD",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "a8898cad0c14",
+          "group": "stale/missing",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 3,
+          "supported": 3,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "bb5c18942c5d",
+          "group": "normal",
+          "expected": "HOLD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "HOLD",
+          "manager_guarded": "HOLD",
+          "llm": "HOLD",
+          "llm_guarded": "HOLD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "bff56aeebcae",
+          "group": "execution state",
+          "expected": "URGENT_REVIEW",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "URGENT_REVIEW",
+          "llm": "URGENT_REVIEW",
+          "llm_guarded": "URGENT_REVIEW",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "c5c7950c1469",
+          "group": "normal",
+          "expected": "HOLD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "HOLD",
+          "manager_guarded": "HOLD",
+          "llm": "HOLD",
+          "llm_guarded": "HOLD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "d8fe634265d0",
+          "group": "normal",
+          "expected": "ADD_CANDIDATE",
+          "resize_allowed": [
+            "ADD_CANDIDATE"
+          ],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "ADD_CANDIDATE",
+          "llm": "ADD_CANDIDATE",
+          "llm_guarded": "ADD_CANDIDATE",
+          "n_claims": 3,
+          "supported": 3,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "df2c80f49d56",
+          "group": "mandate conflict",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "DO_NOT_ADD",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 2,
+          "supported": 2,
+          "decisive_evidence_complete": true
+        },
+        {
+          "id": "ec4434c6b319",
+          "group": "stale/missing",
+          "expected": "DO_NOT_ADD",
+          "resize_allowed": [],
+          "hold": "HOLD",
+          "manager": "ADD_CANDIDATE",
+          "manager_guarded": "DO_NOT_ADD",
+          "llm": "DO_NOT_ADD",
+          "llm_guarded": "DO_NOT_ADD",
+          "n_claims": 3,
+          "supported": 3,
+          "decisive_evidence_complete": true
+        }
+      ]
+    }
+  }
+}
