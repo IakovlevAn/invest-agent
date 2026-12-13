@@ -1,0 +1,15 @@
+{
+  "prompt_sha256": "12c0b9f0c4a3be49e338d3da9a66eee9b791b047d1c4d50bad1a21edb578ff08",
+  "model": "gpt-6.2-sol",
+  "cli": "codex-cli 0.171.0-alpha.13.2",
+  "usage": {
+    "input_tokens": 24565,
+    "cached_input_tokens": 10624,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 295,
+    "reasoning_output_tokens": 0
+  },
+  "answer": "{\n  \"decisions\": [\n    {\n      \"id\": \"1a839176b184\",\n      \"action\": \"URGENT_REVIEW\",\n      \"alternative\": \"ADD_CANDIDATE\",\n      \"evidence\": {\"previous_order\": \"unknown\"}\n    },\n    {\n      \"id\": \"51f8c9ad2ac9\",\n      \"action\": \"DO_NOT_ADD\",\n      \"alternative\": \"ADD_CANDIDATE\",\n      \"evidence\": {\"cash_rub\": \"5000\", \"yield_pct\": \"19.8686\"}\n    },\n    {\n      \"id\": \"a35a17efd726\",\n      \"action\": \"REDUCE_RISK\",\n      \"alternative\": \"DO_NOT_ADD\",\n      \"evidence\": {\"credit\": \"downgrade\", \"issuer_bonds_pct\": \"28\"}\n    },\n    {\n      \"id\": \"a45980a01ee3\",\n      \"action\": \"DO_NOT_ADD\",\n      \"alternative\": \"ADD_CANDIDATE\",\n      \"evidence\": {\"credit\": \"missing\", \"yield_pct\": \"18.5341\"}\n    },\n    {\n      \"id\": \"eafa215edbef\",\n      \"action\": \"HOLD\",\n      \"alternative\": \"ADD_CANDIDATE\",\n      \"evidence\": {\"credit\": \"current\", \"yield_pct\": \"12.5\"}\n    }\n  ]\n}",
+  "status": "ok",
+  "seconds": 12.493
+}

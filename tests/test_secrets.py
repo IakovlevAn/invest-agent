@@ -55,8 +55,12 @@ class PrivateFileStoreTests(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
     def test_rejects_file_outside_approved_roots(self) -> None:
+        # A checkout may itself be under the allowed temporary root.
+        # Use an existing system file on the supported POSIX hosts. The
+        # constructor resolves its path but never opens it.
+        outside = Path("/etc/hosts")
         with self.assertRaisesRegex(SecretStoreError, "вне разрешённого"):
-            PrivateFileRefreshTokenStore(Path(__file__))
+            PrivateFileRefreshTokenStore(outside)
 
 
 if __name__ == "__main__":

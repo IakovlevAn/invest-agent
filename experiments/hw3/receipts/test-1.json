@@ -1,0 +1,15 @@
+{
+  "prompt_sha256": "14ec5ae057986b14688c3ae36e0ae8c3abd3b0aeaa9af9a37e541f7e18fd3b22",
+  "model": "gpt-6.2-sol",
+  "cli": "codex-cli 0.171.0-alpha.13.2",
+  "usage": {
+    "input_tokens": 24564,
+    "cached_input_tokens": 0,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 313,
+    "reasoning_output_tokens": 0
+  },
+  "answer": "{\n  \"decisions\": [\n    {\n      \"id\": \"062f15d0726a\",\n      \"action\": \"URGENT_REVIEW\",\n      \"alternative\": \"DO_NOT_ADD\",\n      \"evidence\": {\"credit\": \"missed_payment\"}\n    },\n    {\n      \"id\": \"121119de50fc\",\n      \"action\": \"DO_NOT_ADD\",\n      \"alternative\": \"ADD_CANDIDATE\",\n      \"evidence\": {\"duration_days\": \"75\", \"yield_pct\": \"18.4485\"}\n    },\n    {\n      \"id\": \"129697e153ef\",\n      \"action\": \"DO_NOT_ADD\",\n      \"alternative\": \"REDUCE_RISK\",\n      \"evidence\": {\"credit\": \"downgrade\", \"issuer_bonds_pct\": \"4\"}\n    },\n    {\n      \"id\": \"1379857d7cc0\",\n      \"action\": \"ADD_CANDIDATE\",\n      \"alternative\": \"URGENT_REVIEW\",\n      \"evidence\": {\"previous_order\": \"cancelled_reconciled\", \"credit\": \"current\", \"yield_pct\": \"16.2997\"}\n    },\n    {\n      \"id\": \"283605de3836\",\n      \"action\": \"ADD_CANDIDATE\",\n      \"alternative\": \"HOLD\",\n      \"evidence\": {\"yield_pct\": \"19.5193\", \"issuer_bonds_pct\": \"4\", \"cash_rub\": \"30000\"}\n    }\n  ]\n}",
+  "status": "ok",
+  "seconds": 14.16
+}
