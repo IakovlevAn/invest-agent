@@ -255,6 +255,101 @@ def inputs(
 
 
 class PortfolioManagerTests(unittest.TestCase):
+    def contribution_case(self, cash="20000"):
+        records = (
+            bond("WARN", emitter_id=1, value="16000", yield_percent="27"),
+            bond("HOLD", emitter_id=2, value="84000", yield_percent="18"),
+            bond("BUY", emitter_id=3, value="1000", yield_percent="24"),
+        )
+        audit, bonds, credit = inputs(
+            records,
+            (
+                rating(
+                    "WARN",
+                    emitter_id=1,
+                    band=RatingBand.ADEQUATE,
+                    signal=CreditSignal("RATING_DOWNGRADE", SignalSeverity.WARNING, "warning"),
+                ),
+                rating("HOLD", emitter_id=2, band=RatingBand.HIGHEST),
+                rating("BUY", emitter_id=3, band=RatingBand.STRONG),
+            ),
+            cash=cash,
+        )
+        manager = PortfolioManager(
+            InvestmentPolicy.from_toml(POLICY_PATH),
+            replace(
+                manager_policy(),
+                minimum_allocation_rub=Decimal("0"),
+                minimum_cash_reserve_rub=Decimal("0"),
+                maximum_single_purchase_share_of_cash=Decimal("1"),
+            ),
+            now=lambda: NOW,
+        )
+        return manager, audit, bonds, credit
+
+    def test_contribution_cures_warning_issuer_without_selling(self):
+        manager, audit, bonds, credit = self.contribution_case()
+        report = manager.recommend(audit, bonds, credit)
+        warning = next(x for x in report.decisions if x.isin == "WARN")
+        scenario = report.scenarios[1]
+        self.assertEqual(warning.recommended_reduce_units, 0)
+        self.assertTrue(warning.credit_warning)
+        self.assertEqual(warning.action, ManagerAction.DO_NOT_ADD)
+        self.assertGreater(scenario.invested_cash_rub, 0)
+        self.assertEqual(scenario.estimated_sale_proceeds_rub, 0)
+        self.assertEqual(scenario.remaining_cash_rub, audit.cash_rub - scenario.invested_cash_rub)
+        self.assertLessEqual(
+            warning.market_value_rub / (bonds.bond_value_rub + scenario.invested_cash_rub),
+            Decimal("0.15"),
+        )
+
+    def test_unavailable_purchase_cannot_excuse_required_reduction(self):
+        manager, audit, bonds, credit = self.contribution_case()
+        report = manager.recommend(audit, bonds, credit)
+        unavailable = manager.apply_bcs_buy_availability(report, audit, bonds, set())
+        warning = next(x for x in unavailable.decisions if x.isin == "WARN")
+        self.assertGreater(warning.recommended_reduce_units, 0)
+        self.assertEqual(unavailable.scenarios[1].invested_cash_rub, 0)
+
+    def test_cash_override_recomputes_scenarios_and_contribution_plan(self):
+        manager, audit, bonds, credit = self.contribution_case(cash="500")
+        report = manager.recommend(audit, bonds, credit)
+        constrained = manager.apply_bcs_buy_availability(
+            report,
+            audit,
+            bonds,
+            {"BUY"},
+            cash_override_rub=Decimal("20000"),
+            include_planned_sale_proceeds=False,
+            buy_lot_cost_rub={"BUY": Decimal("100")},
+        )
+        self.assertEqual(constrained.cash_rub, Decimal("20000"))
+        self.assertEqual(constrained.managed_value_rub, Decimal("121000"))
+        self.assertEqual(constrained.scenarios[0].remaining_cash_rub, Decimal("20000"))
+        self.assertEqual(constrained.scenarios[1].estimated_sale_proceeds_rub, 0)
+        self.assertEqual(
+            constrained.scenarios[1].remaining_cash_rub,
+            Decimal("20000") - constrained.scenarios[1].invested_cash_rub,
+        )
+
+    def test_stress_loss_is_not_flagged_position_value(self):
+        manager, audit, bonds, credit = self.contribution_case()
+        report = manager.recommend(audit, bonds, credit)
+        payload = report.as_dict()["portfolio"]
+        self.assertEqual(Decimal(payload["credit_stress_loss_rub"]), Decimal("4150"))
+        self.assertEqual(
+            Decimal(payload["credit_stress_loss_share_of_bonds"]),
+            Decimal("4150") / Decimal("101000"),
+        )
+        self.assertNotEqual(
+            payload["credit_stress_loss_share_of_bonds"],
+            payload["flagged_credit_exposure_share_of_bonds"],
+        )
+        self.assertEqual(
+            Decimal(payload["flagged_credit_exposure_share_of_bonds"]),
+            Decimal("16000") / Decimal("101000"),
+        )
+
     def manager(self) -> PortfolioManager:
         return PortfolioManager(
             InvestmentPolicy.from_toml(POLICY_PATH),
@@ -524,7 +619,7 @@ class PortfolioManagerTests(unittest.TestCase):
         self.assertEqual(decisions["RU000A000001"].action, ManagerAction.ADD_CANDIDATE)
         self.assertEqual(decisions["RU000A000001"].recommended_add_rub, Decimal("0"))
 
-    def test_credit_reduction_must_precede_new_purchase(self) -> None:
+    def test_post_sale_sleeve_cannot_fund_purchase_above_issuer_cap(self) -> None:
         candidate = bond("RU000A000001", emitter_id=1, value="1000", yield_percent="30")
         speculative = bond("RU000A000002", emitter_id=2, value="99000", yield_percent="28")
         audit, bonds, credit = inputs(
@@ -547,11 +642,13 @@ class PortfolioManagerTests(unittest.TestCase):
         report = self.manager().recommend(audit, bonds, credit)
         scenario = next(item for item in report.scenarios if item.code == "INVEST_CURRENT_CASH")
 
-        self.assertGreater(scenario.invested_cash_rub, Decimal("0"))
+        # Selling almost the entire concentrated issuer shrinks the bond sleeve;
+        # the old pre-sale denominator incorrectly admitted a 5,000 RUB purchase.
+        self.assertEqual(scenario.invested_cash_rub, Decimal("0"))
         self.assertTrue(scenario.recommended)
         self.assertEqual(
             report.primary_action,
-            "REBALANCE_CREDIT_RISK_AND_INVEST_CASH",
+            "REDUCE_CREDIT_RISK_BEFORE_NEW_RISK",
         )
 
     def test_rebalance_scenario_includes_sale_proceeds_and_net_bond_change(self) -> None:
@@ -663,11 +760,11 @@ class PortfolioManagerTests(unittest.TestCase):
 
         self.assertEqual(
             [item.recommended_add_rub for item in report.new_bond_candidates],
-            [Decimal("15000"), Decimal("15000")],
+            [Decimal("20000"), Decimal("15000")],
         )
         scenario = next(item for item in report.scenarios if item.code == "INVEST_CURRENT_CASH")
         self.assertTrue(scenario.recommended)
-        self.assertEqual(scenario.invested_cash_rub, Decimal("30000"))
+        self.assertEqual(scenario.invested_cash_rub, Decimal("35000"))
         self.assertFalse(payload["trade_gate"]["orders_created"])
         self.assertFalse(payload["new_bond_candidates"][0]["bcs_availability_verified"])
 

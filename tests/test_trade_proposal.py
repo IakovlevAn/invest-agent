@@ -19,12 +19,18 @@ from invest_agent.brokers.bcs import (
 )
 from invest_agent.credit import CreditSignal, RatingBand, SignalSeverity
 from invest_agent.domain import PortfolioSnapshot, Side
-from invest_agent.manager import ManagerPolicy, PortfolioManager
+from invest_agent.manager import (
+    ManagerAction,
+    ManagerPolicy,
+    NewBondManagerDecision,
+    PortfolioManager,
+)
 from invest_agent.policy import InvestmentPolicy
 from invest_agent.trade_proposal import (
     CodexConfirmationGate,
     ExactTradeProposalBuilder,
     LocalTradeGateStore,
+    TradeProposalError,
     TradeProposalPolicy,
     proposal_as_dict,
     validate_semantic_confirmation,
@@ -149,7 +155,314 @@ def manager_report_and_snapshot():
     return policy, replace(report, snapshot_digest=snapshot.digest), snapshot
 
 
+def basket_report_and_snapshot(*, first_value: str = "10000"):
+    policy, template, original_snapshot = manager_report_and_snapshot()
+    first_amount = Decimal(first_value)
+    values = (first_amount, Decimal("100000") - first_amount)
+    decisions = tuple(
+        replace(
+            template.decisions[0],
+            ticker=isin,
+            isin=isin,
+            emitter_id=emitter_id,
+            market_value_rub=value,
+            issuer_share_of_bonds=value / Decimal("100000"),
+            action=ManagerAction.HOLD,
+            stress_loss_fraction=Decimal("0.02"),
+            comparable_yield_percent=Decimal(yield_percent),
+            estimated_unit_value_rub=Decimal("1000"),
+            available_units=value / Decimal("1000"),
+            recommended_reduce_rub=Decimal("0"),
+            recommended_reduce_units=0,
+            credit_warning=False,
+        )
+        for isin, emitter_id, value, yield_percent in (
+            (ISIN, 2, values[0], "30"),
+            ("RU000A000003", 3, values[1], "10"),
+        )
+    )
+    snapshot = replace(
+        original_snapshot,
+        positions=tuple(
+            replace(
+                original_snapshot.positions[0],
+                instrument_uid=f"BCS:TQCB:{decision.isin}",
+                ticker=decision.isin,
+                market_value_rub=decision.market_value_rub,
+                quantity=decision.available_units,
+            )
+            for decision in decisions
+        ),
+    )
+    report = replace(
+        template,
+        snapshot_digest=snapshot.digest,
+        total_value_rub=Decimal("150000"),
+        managed_value_rub=Decimal("150000"),
+        bond_value_rub=Decimal("100000"),
+        decisions=decisions,
+        new_bond_candidates=(),
+        scenarios=tuple(
+            replace(scenario, comparable_bond_yield_percent=Decimal("99"))
+            for scenario in template.scenarios
+        ),
+    )
+    return policy, report, snapshot
+
+
+def new_candidate(*, amount: str = "12000", emitter_id: int = 4):
+    return NewBondManagerDecision(
+        ticker="RU000A000004",
+        isin="RU000A000004",
+        name="Новый выпуск",
+        emitter_id=emitter_id,
+        emitter_name="Новый эмитент",
+        current_issuer_share_of_bonds=Decimal("0"),
+        broad_rating_band=RatingBand.HIGHEST,
+        stress_loss_fraction=Decimal("0.02"),
+        comparable_yield_percent=Decimal("20"),
+        duration_days=Decimal("500"),
+        estimated_lot_cost_rub=Decimal("1011"),
+        reference_buy_price_percent=Decimal("100.10"),
+        turnover_today_rub=Decimal("1000000"),
+        ranking_score=Decimal("20"),
+        recommended_add_rub=Decimal(amount),
+        reasons=("покупка по проверенному лимиту",),
+        bcs_availability_verified=True,
+        moex_security_url="https://example.test/security",
+        moex_market_url="https://example.test/market",
+    )
+
+
 class ExactTradeProposalTests(unittest.TestCase):
+    def _build_basket(self, report, snapshot, actions):
+        return ExactTradeProposalBuilder(
+            client=MultiFakeBcsClient(),
+            investment_policy=InvestmentPolicy.from_toml(POLICY_PATH),
+            manager_policy=ManagerPolicy.from_toml(POLICY_PATH),
+            proposal_policy=TradeProposalPolicy.from_toml(POLICY_PATH),
+            now=lambda: NOW,
+        ).build_manager_actions(
+            report=report,
+            snapshot=snapshot,
+            access_token=object(),
+            actions=actions,
+        )
+
+    def test_exact_buy_yield_ignores_unselected_sales_and_other_buys(self) -> None:
+        _, report, snapshot = basket_report_and_snapshot()
+        first, second = report.decisions
+        report = replace(
+            report,
+            decisions=(
+                replace(first, recommended_reduce_rub=Decimal("5000")),
+                replace(second, recommended_add_rub=Decimal("20000")),
+            ),
+            new_bond_candidates=(new_candidate(),),
+        )
+
+        proposal = self._build_basket(report, snapshot, (("RU000A000004", Side.BUY),))
+
+        spent = proposal.orders[0].estimated_cash_rub
+        self.assertEqual(spent, Decimal("11121"))
+        self.assertEqual(
+            proposal.projected_annual_return,
+            (Decimal("1200000") + spent * 20) / (Decimal("100000") + spent) / 100,
+        )
+        self.assertIn(
+            "comparable yield coverage after exact orders: 100.00%; unobserved yields are excluded",
+            proposal.rationale,
+        )
+
+    def test_reprice_checks_issuer_limit_with_fresh_values(self):
+        from invest_agent.executor import ExecutionViolation, _check_repriced_risk
+
+        policy, report, snapshot = basket_report_and_snapshot()
+        report = replace(report, new_bond_candidates=(new_candidate(),))
+        package = self._build_basket(report, snapshot, (("RU000A000004", Side.BUY),))
+        _check_repriced_risk(package, snapshot, policy.maximum_drawdown)
+        lower = replace(
+            snapshot,
+            positions=tuple(
+                replace(p, market_value_rub=p.market_value_rub / 2) for p in snapshot.positions
+            ),
+        )
+        with self.assertRaisesRegex(ExecutionViolation, "issuer budget"):
+            _check_repriced_risk(package, lower, policy.maximum_drawdown)
+
+    def test_partial_sell_yield_uses_removed_units_not_sale_proceeds(self) -> None:
+        _, report, snapshot = basket_report_and_snapshot()
+        report = replace(
+            report,
+            decisions=(
+                replace(report.decisions[0], recommended_reduce_rub=Decimal("3000")),
+                report.decisions[1],
+            ),
+        )
+
+        proposal = self._build_basket(report, snapshot, ((ISIN, Side.SELL),))
+
+        self.assertEqual(proposal.orders[0].quantity_units, 3)
+        self.assertEqual(proposal.orders[0].estimated_cash_rub, Decimal("3027"))
+        self.assertEqual(proposal.projected_annual_return, Decimal("1110000") / 97000 / 100)
+        self.assertEqual(proposal.projected_stress_loss, Decimal("1940") / 150027)
+
+    def test_exact_yield_excludes_unobserved_floaters_from_denominator(self) -> None:
+        _, report, snapshot = basket_report_and_snapshot()
+        report = replace(
+            report,
+            decisions=(
+                report.decisions[0],
+                replace(report.decisions[1], comparable_yield_percent=None),
+            ),
+            new_bond_candidates=(new_candidate(),),
+        )
+
+        proposal = self._build_basket(report, snapshot, (("RU000A000004", Side.BUY),))
+
+        self.assertEqual(proposal.projected_annual_return, Decimal("522420") / 21121 / 100)
+        self.assertIn(
+            "comparable yield coverage after exact orders: 19.01%; unobserved yields are excluded",
+            proposal.rationale,
+        )
+
+    def test_new_issuer_cap_uses_sleeve_after_selected_sales(self) -> None:
+        _, report, snapshot = basket_report_and_snapshot()
+        report = replace(
+            report,
+            decisions=(
+                report.decisions[0],
+                replace(report.decisions[1], recommended_reduce_rub=Decimal("20000")),
+            ),
+            new_bond_candidates=(new_candidate(amount="17000"),),
+        )
+
+        with self.assertRaisesRegex(TradeProposalError, "concentration limit"):
+            self._build_basket(
+                report,
+                snapshot,
+                (("RU000A000003", Side.SELL), ("RU000A000004", Side.BUY)),
+            )
+
+    def test_buy_of_sibling_issue_uses_aggregated_issuer_exposure(self) -> None:
+        _, report, snapshot = basket_report_and_snapshot(first_value="14000")
+        report = replace(report, new_bond_candidates=(new_candidate(amount="5000", emitter_id=2),))
+
+        with self.assertRaisesRegex(TradeProposalError, "concentration limit"):
+            self._build_basket(report, snapshot, (("RU000A000004", Side.BUY),))
+
+    def test_new_issuer_stress_cap_applies_below_concentration_limit(self) -> None:
+        _, report, snapshot = basket_report_and_snapshot()
+        report = replace(
+            report,
+            new_bond_candidates=(
+                replace(new_candidate(amount="5000"), stress_loss_fraction=Decimal("0.7")),
+            ),
+        )
+
+        with self.assertRaisesRegex(TradeProposalError, "credit stress limit"):
+            self._build_basket(report, snapshot, (("RU000A000004", Side.BUY),))
+
+    def test_buy_only_cannot_skip_still_required_risk_reduction(self) -> None:
+        _, report, snapshot = basket_report_and_snapshot(first_value="4000")
+        report = replace(
+            report,
+            decisions=(
+                replace(
+                    report.decisions[0],
+                    action=ManagerAction.REDUCE_RISK,
+                    recommended_reduce_rub=Decimal("1000"),
+                    stress_loss_fraction=Decimal("0.7"),
+                ),
+                report.decisions[1],
+            ),
+            new_bond_candidates=(new_candidate(amount="5000"),),
+        )
+
+        with self.assertRaisesRegex(TradeProposalError, "credit stress limit"):
+            self._build_basket(report, snapshot, (("RU000A000004", Side.BUY),))
+
+    def test_funded_dilution_satisfies_old_risk_without_selling(self) -> None:
+        _, report, snapshot = basket_report_and_snapshot(first_value="16000")
+        report = replace(
+            report,
+            decisions=(
+                replace(
+                    report.decisions[0],
+                    action=ManagerAction.REDUCE_RISK,
+                    recommended_reduce_rub=Decimal("1000"),
+                    stress_loss_fraction=Decimal("0.15"),
+                ),
+                report.decisions[1],
+            ),
+            new_bond_candidates=(new_candidate(),),
+        )
+
+        proposal = self._build_basket(report, snapshot, (("RU000A000004", Side.BUY),))
+
+        self.assertEqual(len(proposal.orders), 1)
+        self.assertEqual(proposal.orders[0].side, Side.BUY)
+
+    def test_warning_without_reduce_action_still_needs_sufficient_exact_dilution(self):
+        _, report, snapshot = basket_report_and_snapshot(first_value="16000")
+        report = replace(
+            report,
+            decisions=(
+                replace(
+                    report.decisions[0],
+                    action=ManagerAction.DO_NOT_ADD,
+                    credit_warning=True,
+                    stress_loss_fraction=Decimal("0.15"),
+                ),
+                report.decisions[1],
+            ),
+            new_bond_candidates=(new_candidate(amount="2000"),),
+        )
+        with self.assertRaisesRegex(TradeProposalError, "concentration limit"):
+            self._build_basket(report, snapshot, (("RU000A000004", Side.BUY),))
+
+    def test_sell_only_can_partially_reduce_an_overconcentrated_risky_issuer(self) -> None:
+        _, report, snapshot = basket_report_and_snapshot(first_value="40000")
+        report = replace(
+            report,
+            decisions=(
+                replace(
+                    report.decisions[0],
+                    action=ManagerAction.REDUCE_RISK,
+                    recommended_reduce_rub=Decimal("1000"),
+                    stress_loss_fraction=Decimal("0.15"),
+                ),
+                report.decisions[1],
+            ),
+        )
+
+        proposal = self._build_basket(report, snapshot, ((ISIN, Side.SELL),))
+
+        self.assertEqual(proposal.orders[0].quantity_units, 1)
+
+    def test_exact_issuer_guard_uses_injected_policy_limit(self) -> None:
+        policy, report, snapshot = basket_report_and_snapshot()
+        report = replace(report, new_bond_candidates=(new_candidate(),))
+        builder = ExactTradeProposalBuilder(
+            client=MultiFakeBcsClient(),
+            investment_policy=policy,
+            manager_policy=replace(
+                ManagerPolicy.from_toml(POLICY_PATH),
+                max_bond_issuer_share_after_add=Decimal("0.10"),
+            ),
+            proposal_policy=TradeProposalPolicy.from_toml(POLICY_PATH),
+            now=lambda: NOW,
+        )
+
+        with self.assertRaisesRegex(TradeProposalError, "concentration limit"):
+            builder.build_manager_action(
+                report=report,
+                snapshot=snapshot,
+                access_token=object(),
+                isin="RU000A000004",
+                side=Side.BUY,
+            )
+
     def test_multiline_confirmation_allows_unrelated_followup_request(self) -> None:
         normalized = validate_semantic_confirmation(
             "Подтверждаю выставление обеих предложенных заявок на покупку\n\n"
@@ -167,6 +480,90 @@ class ExactTradeProposalTests(unittest.TestCase):
                 "Подтверждаю выставление обеих предложенных заявок на покупку\n\n"
                 "Но покупки не выставляй"
             )
+
+    def test_both_requires_exactly_two_orders_before_approval_is_saved(self) -> None:
+        _, report, snapshot = basket_report_and_snapshot()
+        candidates = tuple(
+            replace(new_candidate(emitter_id=i), isin=f"RU000A00000{i}", ticker=f"RU000A00000{i}")
+            for i in (4, 5, 6)
+        )
+        for count in (1, 2, 3):
+            proposal = self._build_basket(
+                replace(report, new_bond_candidates=candidates[:count]),
+                snapshot,
+                tuple((candidate.isin, Side.BUY) for candidate in candidates[:count]),
+            )
+            self.assertEqual(len(proposal.orders), count)
+            for message in (
+                "Подтверждаю выставление обеих заявок",
+                "Да, одобряю выставление ОБЕИХ предложенных заявок на покупку!\nУпрости интерфейс",
+            ):
+                with self.subTest(count=count, message=message), tempfile.TemporaryDirectory() as d:
+                    store = LocalTradeGateStore(Path(d))
+                    store.save_proposal(proposal)
+                    gate = CodexConfirmationGate(
+                        store=store, approval_ttl_seconds=600, now=lambda: NOW
+                    )
+                    if count != 2:
+                        with self.assertRaisesRegex(ApprovalViolation, "order count"):
+                            gate.confirm_semantic(
+                                proposal_digest=proposal.digest, user_message=message
+                            )
+                        self.assertFalse(store.approval_exists(proposal.digest))
+                        continue
+                    with self.assertRaisesRegex(ApprovalViolation, "side"):
+                        gate.confirm_semantic(
+                            proposal_digest=proposal.digest,
+                            user_message="Подтверждаю выставление обеих заявок на продажу",
+                        )
+                    receipt = gate.confirm_semantic(
+                        proposal_digest=proposal.digest, user_message=message
+                    )
+                    self.assertEqual(receipt.approval.proposal_digest, proposal.digest)
+                    self.assertFalse(receipt.orders_created)
+
+    def test_counted_confirmation_rejects_veto_and_unsupported_counts(self) -> None:
+        both = "Подтверждаю выставление обеих заявок"
+        for message in (
+            f"{both}\nОтменяю",
+            f"Стоп\n{both}",
+            f"{both}\nНе выставляй",
+            f"{both}, если успеем",
+            f"{both}?",
+            f"«{both}»",
+            "Подтверждаю выставление 2 заявок",
+            "Подтверждаю выставление двух заявок",
+            "Подтверждаю выставление трёх заявок",
+            "Подтверждаю выставление одной заявки",
+        ):
+            with self.subTest(message=message), self.assertRaises(ApprovalViolation):
+                validate_semantic_confirmation(message)
+
+    def test_explicit_zakupai_verb_authorizes_buys(self) -> None:
+        self.assertEqual(validate_semantic_confirmation("Да ок закупай"), "да ок закупай")
+
+    def test_zakupai_still_rejects_negation_or_conditions(self) -> None:
+        for message in (
+            "не закупай",
+            "закупай если цена упадет",
+            "закупай?",
+            "Да ок закупай\nНо покупки не выставляй",
+        ):
+            with self.subTest(message=message), self.assertRaises(ApprovalViolation):
+                validate_semantic_confirmation(message)
+
+    def test_directional_trade_verb_is_enough_for_exact_bound_proposal(self) -> None:
+        self.assertEqual(
+            validate_semantic_confirmation("покупаем давай"),
+            "покупаем давай",
+        )
+        self.assertEqual(validate_semantic_confirmation("продаем"), "продаем")
+        self.assertEqual(validate_semantic_confirmation("докупай"), "докупай")
+        with self.assertRaises(ApprovalViolation):
+            validate_semantic_confirmation("Купить остаток?\nНе отправляй заявки\nПеревыставляй")
+        for ambiguous in ("давай", "ок", "готово"):
+            with self.subTest(ambiguous=ambiguous), self.assertRaises(ApprovalViolation):
+                validate_semantic_confirmation(ambiguous)
 
     def test_builds_one_digest_for_multiple_exact_orders(self) -> None:
         second_isin = "RU000A000003"
@@ -342,6 +739,14 @@ class ExactTradeProposalTests(unittest.TestCase):
             side=Side.SELL,
         )
         for message in (
+            "Статистика покупок",
+            "Обсудим покупку завтра",
+            "Покупаем\nСтоп",
+            "Продаем\nСтоп",
+            "Подтверждаю улучшение отчёта о продажах",
+            "Одобряю улучшение IMP-001\nПродаем",
+            "докупай",
+            "Продаем\nПередумал",
             "давай",
             "подтверждаю анализ",
             "продаем этот пакет?",
@@ -443,6 +848,70 @@ class ExactTradeProposalTests(unittest.TestCase):
 
         self.assertEqual(proposal.orders[0].lots, 21)
         self.assertEqual(proposal.orders[0].quantity_units, 21)
+
+    def test_each_quote_and_book_must_be_fresh_even_for_resting_limits(self) -> None:
+        policy, report, snapshot = manager_report_and_snapshot()
+        for allow_resting in (False, True):
+            for stale_source in ("quote", "book"):
+                for age_seconds in (61, -6):
+                    with self.subTest(
+                        allow_resting=allow_resting,
+                        stale_source=stale_source,
+                        age_seconds=age_seconds,
+                    ):
+                        client = FakeBcsClient()
+                        stale_at = NOW - timedelta(seconds=age_seconds)
+                        if stale_source == "quote":
+                            quote = client.fetch_quotes(None, ())[0]
+                            client.fetch_quotes = lambda *args, quote=quote, at=stale_at: (
+                                replace(quote, observed_at=at),
+                            )
+                        else:
+                            book = client.fetch_order_book(None)
+                            client.fetch_order_book = lambda *args, book=book, at=stale_at, **kw: (
+                                replace(book, observed_at=at)
+                            )
+                        builder = ExactTradeProposalBuilder(
+                            client=client,
+                            investment_policy=policy,
+                            proposal_policy=replace(
+                                TradeProposalPolicy.from_toml(POLICY_PATH),
+                                allow_resting_limit_orders_without_depth=allow_resting,
+                            ),
+                            now=lambda: NOW,
+                        )
+
+                        with self.assertRaisesRegex(TradeProposalError, "stale"):
+                            builder.build_manager_action(
+                                report=report,
+                                snapshot=snapshot,
+                                access_token=object(),
+                                isin=ISIN,
+                                side=Side.SELL,
+                            )
+
+    def test_fresh_resting_limit_uses_quote_when_book_has_no_depth(self) -> None:
+        policy, report, snapshot = manager_report_and_snapshot()
+        client = FakeBcsClient()
+        book = client.fetch_order_book(None)
+        client.fetch_order_book = lambda *args, **kwargs: replace(book, bids=(), asks=())
+
+        proposal = ExactTradeProposalBuilder(
+            client=client,
+            investment_policy=policy,
+            proposal_policy=TradeProposalPolicy.from_toml(POLICY_PATH),
+            now=lambda: NOW,
+        ).build_manager_action(
+            report=report,
+            snapshot=snapshot,
+            access_token=object(),
+            isin=ISIN,
+            side=Side.SELL,
+        )
+
+        self.assertEqual(proposal.orders[0].lots, 21)
+        self.assertEqual(proposal.orders[0].limit_price, Decimal("99.90"))
+        self.assertEqual(proposal.orders[0].quote_observed_at, NOW - timedelta(seconds=10))
 
 
 if __name__ == "__main__":

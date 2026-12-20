@@ -11,7 +11,7 @@ import tomllib
 import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from pathlib import Path
@@ -33,13 +33,30 @@ from invest_agent.domain import (
     PortfolioSnapshot,
     ProposalBundle,
     Side,
+    holdings_digest,
 )
-from invest_agent.manager import PortfolioManagerReport
+from invest_agent.manager import ManagerAction, ManagerPolicy, PortfolioManagerReport
+from invest_agent.market_observation import validate_market_observation
 from invest_agent.policy import InvestmentPolicy
 
 
 class TradeProposalError(ValueError):
     """An exact package cannot be safely created or confirmed."""
+
+
+@dataclass(frozen=True, slots=True)
+class RequestedBuy:
+    isin: str
+    units: int
+    limit_price: Decimal
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"[A-Z0-9]{12}", self.isin):
+            raise TradeProposalError("requested buy requires an exact ISIN")
+        if isinstance(self.units, bool) or not isinstance(self.units, int) or self.units <= 0:
+            raise TradeProposalError("requested security units must be a positive integer")
+        if not self.limit_price.is_finite() or self.limit_price <= 0:
+            raise TradeProposalError("requested limit must be finite and positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,11 +123,13 @@ class ExactTradeProposalBuilder:
         client: BcsReadClient,
         investment_policy: InvestmentPolicy,
         proposal_policy: TradeProposalPolicy,
+        manager_policy: ManagerPolicy | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self._client = client
         self._investment_policy = investment_policy
         self._proposal_policy = proposal_policy
+        self._manager_policy = manager_policy
         self._now = now or (lambda: datetime.now(tz=UTC))
 
     def build_manager_action(
@@ -139,6 +158,7 @@ class ExactTradeProposalBuilder:
         access_token: BcsAccessToken,
         actions: tuple[tuple[str, Side], ...],
         available_cash_rub: Decimal | None = None,
+        requested_buys: tuple[RequestedBuy, ...] = (),
     ) -> ProposalBundle:
         if report.snapshot_digest != snapshot.digest:
             raise TradeProposalError("manager report and live portfolio snapshot do not match")
@@ -149,9 +169,26 @@ class ExactTradeProposalBuilder:
             raise TradeProposalError("at least one exact manager action is required")
         if len({isin for isin, _ in normalized_actions}) != len(normalized_actions):
             raise TradeProposalError("an ISIN may occur only once in an exact order list")
-        targets = tuple(
-            (isin, side, *_manager_target(report, isin, side)) for isin, side in normalized_actions
-        )
+        requests = {item.isin: item for item in requested_buys}
+        if requested_buys:
+            if len(requests) != len(requested_buys) or set(normalized_actions) != {
+                (isin, Side.BUY) for isin in requests
+            }:
+                raise TradeProposalError("requested buys must match the entire order list")
+            if report.data_failures:
+                raise TradeProposalError("source failures require review before exact purchases")
+            known = {item.isin for item in (*report.decisions, *report.new_bond_candidates)}
+            if set(requests) - known:
+                raise TradeProposalError("requested buy has no current issuer/risk evidence")
+            targets = tuple(
+                (isin, side, Decimal("0"), ("exact quantity and limit chosen by owner",))
+                for isin, side in normalized_actions
+            )
+        else:
+            targets = tuple(
+                (isin, side, *_manager_target(report, isin, side))
+                for isin, side in normalized_actions
+            )
         instruments = self._client.fetch_instruments_by_isins(
             access_token,
             tuple(isin for isin, _ in normalized_actions),
@@ -193,6 +230,7 @@ class ExactTradeProposalBuilder:
                 target_amount_rub=target_amount,
                 available_cash_rub=available_cash,
                 created_at=created_at,
+                requested_buy=requests.get(isin),
             )
             for isin, side, target_amount, _ in targets
         )
@@ -202,20 +240,56 @@ class ExactTradeProposalBuilder:
         )
         if total_buy_cash > available_cash:
             raise TradeProposalError("exact proposed purchases exceed current free cash")
-        projected_return = _projected_return(
-            report,
-            Side.BUY if any(order.side is Side.BUY for order in orders) else Side.SELL,
-        )
+        projected_actions: list[tuple[str, Side, Decimal]] = []
+        sale_value_change = Decimal("0")
+        for (isin, side), order in zip(normalized_actions, orders, strict=True):
+            amount = order.estimated_cash_rub
+            if side is Side.SELL:
+                position = _find_position(snapshot, by_isin[isin])
+                amount = (
+                    position.market_value_rub * Decimal(order.quantity_units) / position.quantity
+                )
+                sale_value_change += order.estimated_cash_rub - amount
+            projected_actions.append((isin, side, amount))
+        exact_actions = tuple(projected_actions)
+        projected_return, comparable_coverage = _projected_return(report, exact_actions)
+        if self._manager_policy is not None:
+            _validate_exact_issuer_limits(
+                report,
+                exact_actions,
+                self._manager_policy,
+                self._investment_policy.maximum_drawdown,
+            )
         projected_stress_loss = _projected_credit_stress_package(
-            report,
-            tuple(
-                (isin, side, order.estimated_cash_rub)
-                for (isin, side), order in zip(normalized_actions, orders, strict=True)
+            replace(
+                report,
+                managed_value_rub=report.managed_value_rub + sale_value_change,
             ),
+            exact_actions,
         )
         proposal = ProposalBundle(
             proposal_id=str(uuid.uuid4()),
             portfolio_snapshot_digest=snapshot.digest,
+            account_ref=snapshot.account_ref,
+            holdings_digest=holdings_digest(snapshot, reprice=self._manager_policy is not None),
+            issuer_cap=(
+                self._manager_policy.max_bond_issuer_share_after_add
+                if self._manager_policy is not None
+                else None
+            ),
+            risk_inputs=tuple(
+                (
+                    item.isin,
+                    item.ticker,
+                    item.emitter_id,
+                    str(item.stress_loss_fraction),
+                    getattr(item, "credit_warning", False)
+                    or getattr(item, "action", None) is ManagerAction.REDUCE_RISK,
+                )
+                for item in (*report.decisions, *report.new_bond_candidates)
+            )
+            if self._manager_policy is not None
+            else (),
             created_at=created_at,
             expires_at=created_at + timedelta(seconds=self._proposal_policy.proposal_ttl_seconds),
             orders=orders,
@@ -225,6 +299,13 @@ class ExactTradeProposalBuilder:
                         *(reason for _, _, _, rationale in targets for reason in rationale),
                         "BCS catalogue, quote and order book verified with a read-only token",
                         "estimated cash includes accrued interest but excludes broker fees",
+                        "comparable yield coverage after exact orders: "
+                        f"{comparable_coverage:.2%}; unobserved yields are excluded",
+                        *(
+                            ("projected return is unavailable; zero is a schema placeholder",)
+                            if comparable_coverage == 0
+                            else ()
+                        ),
                     )
                 )
             ),
@@ -245,6 +326,7 @@ class ExactTradeProposalBuilder:
         target_amount_rub: Decimal,
         available_cash_rub: Decimal,
         created_at: datetime,
+        requested_buy: RequestedBuy | None = None,
     ) -> OrderIntent:
         blockers: list[str] = []
         if instrument.isin == "" or not instrument.is_ruble_bond:
@@ -252,7 +334,8 @@ class ExactTradeProposalBuilder:
         if instrument.is_blocked:
             blockers.append("BCS marks the instrument class as blocked")
         if side is Side.BUY and (
-            instrument.is_qualified_only or not instrument.available_for_unqualified
+            instrument.is_qualified_only
+            or (not instrument.available_for_unqualified and requested_buy is None)
         ):
             blockers.append("BCS does not mark the bond available to an unqualified investor")
         if not quote.trading_is_open:
@@ -269,16 +352,20 @@ class ExactTradeProposalBuilder:
             instrument.primary_board,
         ):
             blockers.append("BCS order book does not match the resolved instrument")
-        quote_moment = max(quote.observed_at, order_book.observed_at)
-        age_seconds = (created_at - quote_moment).total_seconds()
-        if not self._proposal_policy.allow_resting_limit_orders_without_depth and (
-            age_seconds < -5 or age_seconds > self._proposal_policy.maximum_quote_age_seconds
-        ):
-            blockers.append("BCS quote/order book is stale for an exact proposal")
+        quote_moment = min(quote.observed_at, order_book.observed_at)
+        for observation in (quote, order_book):
+            try:
+                validate_market_observation(
+                    observation,
+                    now=created_at,
+                    maximum_age_seconds=self._proposal_policy.maximum_quote_age_seconds,
+                )
+            except ValueError as error:
+                blockers.append(f"{instrument.isin}: {error}")
         raw_price = order_book.best_offer if side is Side.BUY else order_book.best_bid
         if raw_price is None:
             raw_price = quote.offer if side is Side.BUY else quote.bid
-        if raw_price is None:
+        if raw_price is None and requested_buy is None:
             blockers.append("BCS has no quote for the requested limit side")
         if instrument.minimum_step <= 0:
             blockers.append("BCS minimum price step is invalid")
@@ -286,9 +373,17 @@ class ExactTradeProposalBuilder:
             blockers.append("BCS face value or lot size is invalid")
         if blockers:
             raise TradeProposalError("; ".join(blockers))
-        assert raw_price is not None
-
-        limit_price = _align_price(raw_price, instrument.minimum_step, side)
+        if requested_buy is not None:
+            if side is not Side.BUY or requested_buy.isin != instrument.isin:
+                raise TradeProposalError("requested buy does not match the instrument")
+            if requested_buy.units % instrument.lot_size:
+                raise TradeProposalError("requested units are not a whole number of lots")
+            if requested_buy.limit_price % instrument.minimum_step:
+                raise TradeProposalError("requested price is not aligned to the BCS step")
+            limit_price = requested_buy.limit_price
+        else:
+            assert raw_price is not None
+            limit_price = _align_price(raw_price, instrument.minimum_step, side)
         dirty_unit_value = (
             instrument.face_value * limit_price / Decimal("100") + instrument.accrued_interest
         )
@@ -296,7 +391,11 @@ class ExactTradeProposalBuilder:
         if dirty_lot_value <= 0:
             raise TradeProposalError("calculated dirty lot value is not positive")
 
-        if side is Side.SELL:
+        if requested_buy is not None:
+            lots = requested_buy.units // instrument.lot_size
+            if dirty_lot_value * lots > available_cash_rub:
+                raise TradeProposalError("free cash is insufficient for the requested quantity")
+        elif side is Side.SELL:
             position = _find_position(snapshot, instrument)
             if position.market_value_rub <= 0:
                 raise TradeProposalError("current position market value is not positive")
@@ -337,6 +436,8 @@ class ExactTradeProposalBuilder:
                 if (level.price <= limit_price if side is Side.BUY else level.price >= limit_price)
             )
             executable_lots = executable_units // instrument.lot_size
+            if requested_buy is not None and executable_lots < lots:
+                raise TradeProposalError("current depth cannot fill the requested quantity")
             lots = min(lots, executable_lots)
             if lots <= 0:
                 raise TradeProposalError(
@@ -357,9 +458,13 @@ class ExactTradeProposalBuilder:
             lot_size=instrument.lot_size,
             price_step=instrument.minimum_step,
             estimated_cash_rub=estimated_cash,
+            reference_price=raw_price,
             quote_observed_at=quote_moment,
             order_valid_until=created_at
             + timedelta(seconds=self._proposal_policy.order_validity_seconds),
+            broker_eligibility_check_required=(
+                requested_buy is not None and not instrument.available_for_unqualified
+            ),
         )
 
 
@@ -413,6 +518,7 @@ class LocalTradeGateStore:
 
     def load_approval(self, digest: str) -> ConfirmationReceipt:
         validated_digest = _validated_digest(digest)
+        self.ensure_not_revoked(validated_digest)
         path = self.approved / f"{validated_digest}.json"
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -462,6 +568,24 @@ class LocalTradeGateStore:
             raise TradeProposalError("semantic approval has no confirmation evidence")
         return receipt
 
+    def ensure_not_revoked(self, digest: str) -> None:
+        if (self.root / "revoked" / f"{_validated_digest(digest)}.json").exists():
+            raise ApprovalViolation("owner revoked this purchase authorization")
+
+    def revoke_proposal(self, digest: str, *, reason: str) -> None:
+        self.load_proposal(digest)  # Keep the immutable package available for reconciliation.
+        path = self.root / "revoked" / f"{_validated_digest(digest)}.json"
+        if not path.exists():
+            self._atomic_json(
+                path,
+                {
+                    "proposal_digest": digest,
+                    "revoked_at": datetime.now(UTC).isoformat(),
+                    "reason": reason,
+                },
+                exclusive=True,
+            )
+
     def approval_exists(self, digest: str) -> bool:
         return (self.approved / f"{_validated_digest(digest)}.json").is_file()
 
@@ -480,7 +604,11 @@ class LocalTradeGateStore:
         proposal = self.load_proposal(digest)
         if pointer.get("proposal_id") != proposal.proposal_id:
             raise TradeProposalError("active proposal pointer does not match")
-        if now >= proposal.expires_at or self.approval_exists(digest):
+        if (
+            now >= proposal.expires_at
+            or self.approval_exists(digest)
+            or (self.root / "revoked" / f"{digest}.json").exists()
+        ):
             return ()
         return (digest,)
 
@@ -544,11 +672,12 @@ class CodexConfirmationGate:
         approved_by: str = "portfolio-owner-via-codex-semantic",
     ) -> ConfirmationReceipt:
         digest = _validated_digest(proposal_digest)
+        self._store.ensure_not_revoked(digest)
         normalized_message = validate_semantic_confirmation(user_message)
         if self._store.approval_exists(digest):
             raise ApprovalViolation("proposal was already confirmed")
         proposal = self._store.load_proposal(digest)
-        _validate_semantic_sides(normalized_message, proposal)
+        _validate_semantic_scope(normalized_message, proposal)
         now = self._now()
         if self._store.active_unapproved_digests(now=now) != (digest,):
             raise ApprovalViolation("semantic confirmation requires exactly one active proposal")
@@ -572,7 +701,7 @@ class CodexConfirmationGate:
             state="APPROVED_AWAITING_ISOLATED_EXECUTOR",
             orders_created=False,
             confirmation_mode="CODEX_SEMANTIC",
-            confirmation_evidence_digest=_confirmation_evidence_digest(normalized_message),
+            confirmation_evidence_digest=_confirmation_evidence_digest(user_message),
         )
         self._store.save_approval(receipt)
         return receipt
@@ -580,6 +709,10 @@ class CodexConfirmationGate:
 
 def proposal_as_dict(proposal: ProposalBundle) -> dict[str, Any]:
     payload = proposal.canonical_payload()
+    payload.pop("account_ref", None)
+    payload.pop("holdings_digest", None)
+    payload.pop("risk_inputs", None)
+    payload.pop("issuer_cap", None)
     payload["proposal_digest"] = proposal.digest
     payload["confirmation_mode"] = "CODEX_SEMANTIC"
     side_examples = {
@@ -605,60 +738,64 @@ def validate_semantic_confirmation(user_message: str) -> str:
     lines = [re.sub(r"\s+", " ", line).strip() for line in normalized_full.splitlines()]
     lines = [line for line in lines if line]
     normalized = " ".join(lines)
-    if not normalized or len(normalized) > 500:
+    if not normalized or len(normalized) > 4000:
         raise ApprovalViolation("semantic confirmation is empty or unexpectedly long")
-    if len(lines) > 1:
-        unrelated = " ".join(lines[1:])
-        trade_terms = r"(?:заяв\w*|покуп\w*|продаж\w*|сделк\w*|выстав\w*|исполн\w*)"
-        negative_terms = r"(?:не|нет|без|отмен\w*|стоп|позже|потом|если|когда)"
-        if re.search(
-            rf"(?:{negative_terms}.{{0,40}}{trade_terms}|"
-            rf"{trade_terms}.{{0,40}}{negative_terms})",
-            unrelated,
-        ):
-            raise ApprovalViolation("later text contradicts the trade confirmation")
-        normalized = lines[0]
-    if "?" in normalized:
-        raise ApprovalViolation("a question cannot authorize a trade")
-    if re.search(r"\d", normalized):
-        raise ApprovalViolation("semantic confirmation cannot override numeric trade parameters")
+    # A reply about development, a quotation or a veto on any line must
+    # never reach the trade gate as an affirmative fragment.
     if re.search(
-        r"\b(?:не|нет|без|но|кроме|часть\w*|половин\w*|друг\w*|услов\w*|"
-        r"отмен\w*|стоп|позже|потом|после|пока|если|когда|возможн\w*|"
-        r"наверн\w*|дума\w*|можно|хочу)\b",
+        r"[?\d«»\"'<>“”]|(?:^|\s)imp[- ]|\b(?:не|нет|стоп|отмен\w*|передум\w*|"
+        r"подожд\w*|погод\w*|позже|потом|если|когда|пока|но|только|кроме|"
+        r"без|после|вместо|часть\w*|половин\w*|услов\w*|улучш\w*|апрув\w*)\b",
         normalized,
     ):
-        raise ApprovalViolation("ambiguous or negative wording cannot authorize a trade")
-    confirmation = re.search(
-        r"\b(?:подтвержда\w*|одобря\w*|соглас(?:ен|на|ны))\b",
-        normalized,
-    )
-    action = re.search(
-        r"\b(?:выстав\w*|исполн\w*|покуп\w*|прода\w*|соверш\w*|отправ\w*)\b",
-        normalized,
-    )
-    trade_object = re.search(
-        r"\b(?:пакет\w*|заяв\w*|сделк\w*|покупк\w*|продаж\w*|ордер\w*|"
-        r"актив\w*|позиц\w*|бумаг\w*)\b",
-        normalized,
-    )
-    if trade_object is None or (confirmation is None and action is None):
+        raise ApprovalViolation("text contradicts or qualifies the trade confirmation")
+    # Only independently recognisable UI requests may accompany the trade.
+    clauses = [
+        line
+        for line in lines
+        if not (
+            re.fullmatch(
+                r"(?:и )?(?:(?:исправь код и )?упрости интерфейс|"
+                r"убери (?:технический )?термин из интерфейса)[.!]?",
+                line,
+            )
+        )
+    ]
+    if len(clauses) != 1:
+        raise ApprovalViolation("text contradicts or qualifies the trade confirmation")
+    clause = clauses[0].removeprefix("- ").rstrip(".!")
+    if not re.fullmatch(
+        r"(?:(?:да|ок|давай)[, ]+)*"
+        r"(?:(?:покупаем|покупай|докупай|докупаем|закупай|закупаем|продаем|продавай|"
+        r"перевыставляй)(?: (?:этот пакет|(?:все )?(?:предложенные )?"
+        r"(?:активы|позиции|бумаги|заявки)))?"
+        r"|(?:подтверждаю|одобряю) (?:выставление (?:всех |обеих )?"
+        r"(?:предложенных )?заявок(?: на (?:покупку|продажу))?"
+        r"|(?:покупку|продажу)(?: (?:всех )?(?:предложенных )?(?:бумаг|активов|позиций))?)"
+        r"|делаешь закупку \(даю свое подтверждение\)?)"
+        r"(?:[, ]+(?:давай|подтверждаю))?",
+        clause,
+    ):
         raise ApprovalViolation(
             "semantic confirmation must explicitly authorize the proposed trades"
         )
-    return normalized
+    return clause
 
 
 def _confirmation_evidence_digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _validate_semantic_sides(
+def _validate_semantic_scope(
     normalized_message: str,
     proposal: ProposalBundle,
 ) -> None:
+    # "Обеих" is the only explicit count admitted by the confirmation grammar.
+    # It refers to orders in the entire package, even when no side is specified.
+    if "обеих" in normalized_message.split() and len(proposal.orders) != 2:
+        raise ApprovalViolation("semantic confirmation order count does not match the proposal")
     proposal_sides = {order.side for order in proposal.orders}
-    mentions_buy = re.search(r"\bпокуп\w*", normalized_message) is not None
+    mentions_buy = re.search(r"\b(?:покуп\w*|докуп\w*|закуп\w*)", normalized_message) is not None
     mentions_sell = re.search(r"\b(?:прода\w*|продаж\w*)", normalized_message) is not None
     mentioned_sides = {
         side
@@ -695,20 +832,84 @@ def _manager_target(
     raise TradeProposalError("manager report has no matching exact action")
 
 
-def _projected_return(report: PortfolioManagerReport, side: Side) -> Decimal:
-    if side is Side.BUY:
-        invested = next(
-            (
-                scenario.comparable_bond_yield_percent
-                for scenario in report.scenarios
-                if scenario.code == "INVEST_CURRENT_CASH"
-            ),
-            None,
+def _projected_bond_values(
+    report: PortfolioManagerReport,
+    actions: tuple[tuple[str, Side, Decimal], ...],
+) -> dict[str, Decimal]:
+    values = {decision.isin: decision.market_value_rub for decision in report.decisions}
+    for isin, side, amount in actions:
+        current = values.get(isin, Decimal("0"))
+        values[isin] = (
+            max(Decimal("0"), current - amount) if side is Side.SELL else current + amount
         )
-        if invested is not None:
-            return invested / Decimal("100")
-    current = report.current_comparable_bond_yield_percent
-    return Decimal("0") if current is None else current / Decimal("100")
+    return values
+
+
+def _projected_return(
+    report: PortfolioManagerReport,
+    actions: tuple[tuple[str, Side, Decimal], ...],
+) -> tuple[Decimal, Decimal]:
+    values = _projected_bond_values(report, actions)
+    yields = {
+        item.isin: item.comparable_yield_percent
+        for item in (*report.decisions, *report.new_bond_candidates)
+    }
+    covered = {
+        isin: value for isin, value in values.items() if value > 0 and yields.get(isin) is not None
+    }
+    covered_value = sum(covered.values(), Decimal("0"))
+    if covered_value == 0:
+        return Decimal("0"), Decimal("0")
+    weighted_yield = sum((value * yields[isin] for isin, value in covered.items()), Decimal("0"))
+    bond_value = report.bond_value_rub + sum(
+        (amount if side is Side.BUY else -amount for _, side, amount in actions),
+        Decimal("0"),
+    )
+    return (
+        weighted_yield / covered_value / Decimal("100"),
+        covered_value / bond_value if bond_value > 0 else Decimal("0"),
+    )
+
+
+def _validate_exact_issuer_limits(
+    report: PortfolioManagerReport,
+    actions: tuple[tuple[str, Side, Decimal], ...],
+    policy: ManagerPolicy,
+    maximum_drawdown: Decimal,
+) -> None:
+    buy_isins = {isin for isin, side, _ in actions if side is Side.BUY}
+    if not buy_isins:
+        return
+    by_isin = {item.isin: item for item in (*report.decisions, *report.new_bond_candidates)}
+    checked_emitters = {by_isin[isin].emitter_id for isin in buy_isins}
+    checked_emitters.update(
+        item.emitter_id
+        for item in report.decisions
+        if item.action is ManagerAction.REDUCE_RISK or item.credit_warning
+    )
+    issuer_values: dict[int, Decimal] = {}
+    issuer_stress: dict[int, Decimal] = {}
+    for isin, value in _projected_bond_values(report, actions).items():
+        item = by_isin[isin]
+        issuer_values[item.emitter_id] = issuer_values.get(item.emitter_id, Decimal("0")) + value
+        issuer_stress[item.emitter_id] = (
+            issuer_stress.get(item.emitter_id, Decimal("0")) + value * item.stress_loss_fraction
+        )
+    bond_value = report.bond_value_rub + sum(
+        (amount if side is Side.BUY else -amount for _, side, amount in actions),
+        Decimal("0"),
+    )
+    issuer_value_limit = bond_value * policy.max_bond_issuer_share_after_add
+    issuer_stress_limit = issuer_value_limit * maximum_drawdown
+    for emitter_id in sorted(checked_emitters):
+        if issuer_values.get(emitter_id, Decimal("0")) > issuer_value_limit:
+            raise TradeProposalError(
+                f"exact order list exceeds issuer {emitter_id} concentration limit"
+            )
+        if issuer_stress.get(emitter_id, Decimal("0")) > issuer_stress_limit:
+            raise TradeProposalError(
+                f"exact order list exceeds issuer {emitter_id} credit stress limit"
+            )
 
 
 def _projected_credit_stress_package(
@@ -781,6 +982,10 @@ def _proposal_from_dict(payload: Mapping[str, Any]) -> ProposalBundle:
         return ProposalBundle(
             proposal_id=str(payload["proposal_id"]),
             portfolio_snapshot_digest=str(payload["portfolio_snapshot_digest"]),
+            account_ref=payload.get("account_ref"),
+            holdings_digest=payload.get("holdings_digest"),
+            risk_inputs=tuple(tuple(row) for row in payload.get("risk_inputs", ())),
+            issuer_cap=Decimal(payload["issuer_cap"]) if "issuer_cap" in payload else None,
             created_at=_datetime(payload["created_at"]),
             expires_at=_datetime(payload["expires_at"]),
             orders=orders,
@@ -814,6 +1019,10 @@ def _order_from_dict(payload: Mapping[str, Any]) -> OrderIntent:
         blocked_reason=(
             None if payload["blocked_reason"] is None else str(payload["blocked_reason"])
         ),
+        broker_eligibility_check_required=payload.get("broker_eligibility_check_required", False),
+        reference_price=Decimal(payload["reference_price"])
+        if "reference_price" in payload
+        else None,
     )
 
 

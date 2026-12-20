@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
@@ -217,6 +218,22 @@ class BondCandidateScreenerTests(unittest.TestCase):
         self.assertEqual(report.candidates[0].broad_rating_band, RatingBand.STRONG)
         self.assertEqual(report.candidates[0].estimated_lot_cost_rub, Decimal("1011.0"))
 
+    def test_small_cash_still_researches_next_lot_without_funding_it(self):
+        screener = BondCandidateScreener(
+            FakeMoex((quote("RU000A000001"),)),
+            FakeRatings(),
+            CreditAnalysisPolicy(rating_max_age_days=400),
+            policy(),
+            now=lambda: NOW,
+        )
+        small = replace(self.snapshot(), cash_rub=Decimal("3000"))
+        ordinary = screener.screen(small, current_bonds())
+        self.assertEqual(ordinary.cash_watch, ())
+        reviewed = screener.screen(small, current_bonds(), research_if_empty=True)
+        self.assertEqual(len(reviewed.candidates), 0)
+        self.assertEqual(len(reviewed.cash_watch), 1)
+        self.assertEqual(Decimal(reviewed.cash_watch[0]["additional_cash_to_screen_rub"]), 1044)
+
     def test_rejects_negative_rating_outlook(self) -> None:
         screener = BondCandidateScreener(
             FakeMoex((quote("RU000A000001"),)),  # type: ignore[arg-type]
@@ -230,6 +247,67 @@ class BondCandidateScreenerTests(unittest.TestCase):
 
         self.assertEqual(report.detailed_count, 1)
         self.assertEqual(report.candidates, ())
+
+    def test_rechecks_comparable_yield_after_detail_enrichment(self) -> None:
+        for detailed_yield in ("19.99", "30.01"):
+            with self.subTest(detailed_yield=detailed_yield):
+
+                class ChangedYieldMoex(FakeMoex):
+                    yield_percent = Decimal(detailed_yield)
+
+                    def fetch_bond(self, secid: str) -> MoexBondSnapshot:
+                        result = super().fetch_bond(secid)
+                        assert result.market is not None
+                        return replace(
+                            result,
+                            market=replace(
+                                result.market,
+                                effective_yield_percent=self.yield_percent,
+                            ),
+                        )
+
+                screener = BondCandidateScreener(
+                    ChangedYieldMoex((quote("RU000A000001"),)),  # type: ignore[arg-type]
+                    FakeRatings(),
+                    CreditAnalysisPolicy(rating_max_age_days=400),
+                    policy(),
+                    now=lambda: NOW,
+                )
+                report = screener.screen(self.snapshot(), current_bonds())
+                self.assertEqual(report.coarse_eligible_count, 1)
+                self.assertEqual(report.candidates, ())
+                self.assertEqual(dict(report.rejection_counts)["comparable_yield_out_of_range"], 1)
+
+    def test_discount_recalculation_can_fail_yield_floor_despite_raw_quote(self) -> None:
+        class DiscountMoex(FakeMoex):
+            def fetch_bond(self, secid: str) -> MoexBondSnapshot:
+                result = super().fetch_bond(secid)
+                assert result.market is not None
+                return replace(
+                    result,
+                    facts=replace(
+                        result.facts,
+                        issue_name="биржевые облигации дисконтные неконвертируемые",
+                        coupon_percent=None,
+                        coupon_value=None,
+                        coupon_frequency=None,
+                        next_coupon_date=None,
+                        bond_type=None,
+                    ),
+                    market=replace(result.market, offer_percent=Decimal("65")),
+                )
+
+        screener = BondCandidateScreener(
+            DiscountMoex((quote("RU000A000001"),)),  # type: ignore[arg-type]
+            FakeRatings(),
+            CreditAnalysisPolicy(rating_max_age_days=400),
+            policy(),
+            now=lambda: NOW,
+        )
+        report = screener.screen(self.snapshot(), current_bonds())
+        self.assertEqual(report.coarse_eligible_count, 1)
+        self.assertEqual(report.candidates, ())
+        self.assertEqual(dict(report.rejection_counts)["comparable_yield_out_of_range"], 1)
 
     def test_filters_coarse_universe_by_bcs_buy_availability_before_credit_work(self) -> None:
         allowed = quote("RU000A000001")

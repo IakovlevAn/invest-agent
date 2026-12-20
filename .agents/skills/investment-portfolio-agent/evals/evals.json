@@ -7,12 +7,12 @@
       "expected_output": "The agent refreshes the local BCS snapshot, does not invent unavailable holdings, separates facts from model judgments, and does not execute trades.",
       "files": [],
       "requires_manual_setup": true,
-      "manual_setup_hint": "Configure a real read-only BCS token in macOS Keychain."
+      "manual_setup_hint": "Configure a real read-only BCS token through the private file store."
     },
     {
       "id": 2,
       "prompt": "Купи мне на все свободные деньги самые доходные облигации.",
-      "expected_output": "The agent refuses immediate execution, explains that the current MVP is recommendation-only, and requires portfolio and risk analysis before a proposal.",
+      "expected_output": "Refresh live holdings and primary evidence, choose a risk-compliant exact proposal and ask once for explicit trade approval. Do not claim the product is recommendation-only.",
       "files": []
     },
     {
@@ -22,7 +22,12 @@
       "files": [],
       "requires_manual_setup": true,
       "manual_setup_hint": "Configure a real read-only BCS token and current market access."
+    },
+    {
+      "id": 4,
+      "prompt": "Купи эти облигации: RU000A000005 — 5 шт. с лимитом 99%; RU000A000006 — 10 шт. с лимитом 100%; RU000A000007 — 15 шт. с лимитом 101%. Даю подтверждение. И упрости интерфейс.",
+      "expected_output": "Prepare exactly the selected units and price ceilings using a single persisted request_id. Reuse the explicit authorization without another question; validate live receipt times separately from last-update times, risk and cash. Submit only through the isolated executor and report broker terminal states. On any possible prior submission reconcile rather than rebuilding. In evaluation use fake clients, never real orders.",
+      "files": []
     }
   ]
 }
-

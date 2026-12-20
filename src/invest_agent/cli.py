@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
 
@@ -15,6 +15,7 @@ from invest_agent.asset_dynamics import PortfolioAssetDynamicsAnalyzer
 from invest_agent.audit import PortfolioAuditor, render_audit_json, render_audit_text
 from invest_agent.bond_report import (
     BondPortfolioEnricher,
+    market_yield,
     render_bond_report_json,
     render_bond_report_text,
 )
@@ -69,6 +70,7 @@ from invest_agent.rates import (
 )
 from invest_agent.ratings.cbr import CbrRatingsClient
 from invest_agent.reader import PortfolioReader
+from invest_agent.risk_context import RiskReviewPolicy, collect_context
 from invest_agent.secrets import (
     PrivateFileRefreshTokenStore,
     SecretStoreError,
@@ -96,8 +98,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="invest-agent")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    commands.add_parser("daily-capture", help="Collect one private daily recommendation")
+    history = commands.add_parser(
+        "history-report", help="Build private chart series from saved JSON without broker access"
+    )
+    history.add_argument("--input", type=Path, required=True)
+    history.add_argument("--report", type=Path, help="Russian decision memo to include")
+    history.add_argument("--decision", type=Path, help="Private dated hypothesis and reviews")
+
     portfolio = commands.add_parser("portfolio", help="Read and normalize the BCS portfolio")
     _add_read_options(portfolio)
+
+    watch = commands.add_parser(
+        "risk-watch", help="Read-only protective levels and cached public signals"
+    )
+    _add_read_options(watch)
+    ack = commands.add_parser("risk-watch-ack", help="Acknowledge delivered monitor alerts locally")
+    ack.add_argument("--checked-at", required=True)
 
     cash_terms = commands.add_parser(
         "cash-terms",
@@ -140,14 +157,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Build an approval-gated portfolio-manager recommendation",
     )
     _add_read_options(recommend)
+    recommend.add_argument("--paper", action="store_true", help="Include virtual comparison")
 
     proposal = commands.add_parser(
         "proposal",
         help="Build and persist an exact BCS-verified list of limit orders",
     )
     _add_read_options(proposal)
+    proposal.add_argument(
+        "--orders-file",
+        type=Path,
+        help="Private owner-selected request: request_id and exact ISIN/unit/limit buys",
+    )
     proposal.add_argument("--isin", help="Exact ISIN from the manager report")
     proposal.add_argument("--side", choices=("BUY", "SELL"))
+    proposal.add_argument(
+        "--recommended-buys",
+        action="store_true",
+        help="Build an exact list from all funded buys in the freshly constrained report",
+    )
     proposal.add_argument(
         "--action",
         action="append",
@@ -176,8 +204,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Record an explicit semantic Codex confirmation without sending an order",
     )
     confirm.add_argument("--digest", required=True, help="Full SHA-256 proposal digest")
-    confirm.add_argument("--user-confirmation", required=True)
+    confirmation_input = confirm.add_mutually_exclusive_group(required=True)
+    confirmation_input.add_argument("--user-confirmation")
+    confirmation_input.add_argument("--confirmation-file", type=Path)
     confirm.add_argument("--format", choices=("text", "json"), default="text")
+
+    cancel_request = commands.add_parser(
+        "cancel-request",
+        help="Revoke a local purchase instruction without broker operations",
+    )
+    cancel_request.add_argument("--orders-file", type=Path, required=True)
+    cancel_request.add_argument("--reason", required=True)
 
     token_check = commands.add_parser(
         "trade-token-check",
@@ -221,6 +258,58 @@ def _add_read_options(command: argparse.ArgumentParser) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "daily-capture":
+            from invest_agent.daily_capture import capture_daily
+
+            capture = capture_daily()
+            print(json.dumps(capture, ensure_ascii=False))
+            return 0 if capture["status"] == "captured" else 1
+        if args.command == "risk-watch-ack":
+            from invest_agent.risk_watch import acknowledge_watch
+
+            print(json.dumps(acknowledge_watch(PROJECT_ROOT / ".local", args.checked_at)))
+            return 0
+        if args.command == "cancel-request":
+            from invest_agent.requested_purchase import cancel_purchase_request
+
+            result = cancel_purchase_request(
+                args.orders_file,
+                LocalTradeGateStore(TRADE_GATE_ROOT),
+                reason=args.reason,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "proposal" and args.orders_file:
+            if any(
+                (args.isin, args.side, args.action, args.recommended_buys, args.exclude_buy_isin)
+            ):
+                raise TradeProposalError("--orders-file cannot be combined with manager actions")
+            from invest_agent.requested_purchase import reusable_requested_proposal
+
+            prior = reusable_requested_proposal(
+                args.orders_file,
+                LocalTradeGateStore(TRADE_GATE_ROOT),
+            )
+            if prior is not None:
+                payload = proposal_as_dict(prior)
+                payload["existing_request"] = True
+                payload["approval_already_recorded"] = LocalTradeGateStore(
+                    TRADE_GATE_ROOT
+                ).approval_exists(prior.digest)
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+                return 0
+        if args.command == "history-report":
+            from invest_agent.history import archive_input
+
+            result = archive_input(
+                args.input,
+                PROJECT_ROOT / ".local" / "portfolio-history",
+                now=datetime.now(UTC),
+                report_md=args.report.read_text(encoding="utf-8") if args.report else "",
+                decision=args.decision,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+            return 0 if result["status"] == "success" else 2
         if args.command == "trade-token-check":
             token_file = args.token_file or _configured_path_from_local_env(
                 LOCAL_ENV_FILE,
@@ -288,7 +377,11 @@ def main(argv: list[str] | None = None) -> int:
                 approval_ttl_seconds=proposal_policy.proposal_ttl_seconds,
             ).confirm_semantic(
                 proposal_digest=args.digest,
-                user_message=args.user_confirmation,
+                user_message=(
+                    args.confirmation_file.read_text(encoding="utf-8")
+                    if args.confirmation_file
+                    else args.user_confirmation
+                ),
             )
             if args.format == "json":
                 print(json.dumps(receipt.as_dict(), ensure_ascii=False, indent=2))
@@ -304,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             return 0
         if args.command in {
+            "risk-watch",
             "portfolio",
             "cash-terms",
             "bond-income",
@@ -324,6 +418,24 @@ def main(argv: list[str] | None = None) -> int:
                 is_iis=True,
             ).refresh_session()
             snapshot = session.snapshot
+        if args.command == "risk-watch":
+            from invest_agent.risk_watch import run_watch
+
+            result = run_watch(session, bcs, POLICY_FILE, PROJECT_ROOT / ".local")
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result["status"] == "OK" else 2
+        if args.command == "proposal" and args.orders_file:
+            from invest_agent.requested_purchase import build_requested_purchase
+
+            payload = build_requested_purchase(
+                path=args.orders_file,
+                session=session,
+                bcs=bcs,
+                policy_file=POLICY_FILE,
+                store=LocalTradeGateStore(TRADE_GATE_ROOT),
+            )
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
         if args.command == "cash-terms":
             payload = {
                 "as_of": snapshot.as_of.isoformat(),
@@ -413,13 +525,33 @@ def main(argv: list[str] | None = None) -> int:
             print(renderer(report))
             return 0
         if args.command in {"recommend", "proposal"}:
-            investment_policy, audit, bonds, manager, report = _build_manager_report(
+            (investment_policy, audit, bonds, manager, report, dynamics, context) = (
+                _build_manager_report(
+                    snapshot,
+                    research_if_empty=args.command == "recommend",
+                    buy_availability=lambda isins: _bcs_buy_available_isins(
+                        bcs,
+                        session.access_token,
+                        isins,
+                    ),
+                )
+            )
+            from invest_agent.risk_watch import protective_inputs
+
+            protection = protective_inputs(
                 snapshot,
-                buy_availability=lambda isins: _bcs_buy_available_isins(
-                    bcs,
-                    session.access_token,
-                    isins,
-                ),
+                bcs,
+                session.access_token,
+                bonds,
+                dynamics,
+                POLICY_FILE,
+                PROJECT_ROOT / ".local",
+            )
+            from invest_agent.protection import merge_protective_context
+
+            context = merge_protective_context(context, protection)
+            report = manager.apply_contextual_risk(
+                report, audit, bonds, context, advisory_only=args.command == "recommend"
             )
             if args.command == "proposal":
                 cash_by_term = dict(session.cash_by_settlement_term_rub)
@@ -437,15 +569,20 @@ def main(argv: list[str] | None = None) -> int:
                     session.access_token,
                     include_planned_sale_proceeds=not args.current_cash_only,
                     cash_override_rub=proposal_cash_rub,
+                    maximum_buy_quote_age_seconds=TradeProposalPolicy.from_toml(
+                        POLICY_FILE
+                    ).maximum_quote_age_seconds,
+                    context=context,
                     excluded_buy_isins={
                         isin.strip().upper() for isin in args.exclude_buy_isin if isin.strip()
                     },
                 )
-                actions = _parse_exact_actions(args)
+                actions = _selected_manager_actions(args, report)
                 proposal = ExactTradeProposalBuilder(
                     client=bcs,
                     investment_policy=investment_policy,
                     proposal_policy=TradeProposalPolicy.from_toml(POLICY_FILE),
+                    manager_policy=ManagerPolicy.from_toml(POLICY_FILE),
                 ).build_manager_actions(
                     report=report,
                     snapshot=snapshot,
@@ -453,7 +590,6 @@ def main(argv: list[str] | None = None) -> int:
                     actions=actions,
                     available_cash_rub=proposal_cash_rub,
                 )
-                LocalTradeGateStore(TRADE_GATE_ROOT).save_proposal(proposal)
                 payload = proposal_as_dict(proposal)
                 payload["user_facing_name"] = "список заявок"
                 payload["manager_actions"] = {
@@ -490,32 +626,42 @@ def main(argv: list[str] | None = None) -> int:
                     ],
                 }
                 payload["buy_bond_details"] = _buy_bond_details(proposal)
+                payload["available_cash_rub"] = format(proposal_cash_rub, "f")
+                payload["remaining_cash_rub"] = format(
+                    proposal_cash_rub
+                    - sum(
+                        (
+                            order.estimated_cash_rub
+                            for order in proposal.orders
+                            if order.side is Side.BUY
+                        ),
+                        Decimal("0"),
+                    ),
+                    "f",
+                )
+                from invest_agent.order_review import render_order_review
+
+                public_payload = _public_order_list_payload(payload)
+                review = render_order_review(public_payload)
+                public_payload["review_markdown"] = review
+                gate = LocalTradeGateStore(TRADE_GATE_ROOT)
+                gate.save_proposal(proposal)
+                gate._atomic_json(gate.pending / f"{proposal.digest}-review.json", public_payload)
                 if args.format == "json":
                     print(
                         json.dumps(
-                            _public_order_list_payload(payload),
+                            public_payload,
                             ensure_ascii=False,
                             indent=2,
                         )
                     )
                 else:
-                    order_lines = "\n".join(
-                        f"- {order.side.value} {order.ticker}: {order.lots} лот(ов), "
-                        f"{order.quantity_units} шт., лимит {order.limit_price}; "
-                        f"до {order.order_valid_until.isoformat()}; "
-                        f"расчётно {order.estimated_cash_rub} ₽"
-                        for order in proposal.orders
-                    )
-                    print(
-                        "Точный список лимитных заявок "
-                        "сформирован.\n"
-                        f"{order_lines}\n"
-                        "Заявки в БКС не отправлены."
-                    )
+                    print(review)
                 return 0
 
             try:
                 checks_complete = True
+                indications = []
                 report, checks = _apply_bcs_manager_constraints(
                     manager,
                     report,
@@ -523,6 +669,14 @@ def main(argv: list[str] | None = None) -> int:
                     bonds,
                     bcs,
                     session.access_token,
+                    context=context,
+                    indications=indications,
+                    advisory_only=True,
+                    include_planned_sale_proceeds=False,
+                    settlement_cash=dict(session.cash_by_settlement_term_rub),
+                    maximum_buy_quote_age_seconds=TradeProposalPolicy.from_toml(
+                        POLICY_FILE
+                    ).maximum_quote_age_seconds,
                 )
             except BcsApiError as error:
                 checks_complete = False
@@ -532,12 +686,20 @@ def main(argv: list[str] | None = None) -> int:
                     data_failures=tuple(sorted({*report.data_failures, str(error)})),
                 )
             payload = report.as_dict()
+            from invest_agent.opportunities import review_opportunities
+
+            payload["opportunity_review"] = review_opportunities(
+                report,
+                indications if checks_complete else (),
+                dict(session.cash_by_settlement_term_rub),
+                investment_policy,
+                ManagerPolicy.from_toml(POLICY_FILE),
+                now=datetime.now(UTC),
+                max_age=TradeProposalPolicy.from_toml(POLICY_FILE).maximum_quote_age_seconds,
+            )
+            payload["public_signals"] = _public_signal_report(bonds)
             payload["bcs_trade_checks"] = [check.as_dict() for check in checks]
             payload["bond_income"] = bond_income_as_dict(session.bond_income_summary)
-            dynamics = PortfolioAssetDynamicsAnalyzer(MoexIssClient()).analyze(
-                snapshot,
-                bonds,
-            )
             payload["asset_dynamics"] = dynamics.as_dict()
             try:
                 rate_report = BondRateModel(RateScenarioPolicy.from_toml(POLICY_FILE)).analyze(
@@ -552,6 +714,27 @@ def main(argv: list[str] | None = None) -> int:
                 payload["rate_model"] = {"status": "UNAVAILABLE", "error": str(error)}
                 payload["data_failures"].append(str(error))
             payload["data_failures"] = sorted(set(payload["data_failures"]))
+            if args.paper:
+                from invest_agent.paper import daily_paper
+
+                balances = dict(session.cash_by_settlement_term_rub)
+                capital = min(report.cash_rub, balances.get("T1", Decimal(0)))
+                capital -= ManagerPolicy.from_toml(POLICY_FILE).minimum_cash_reserve_rub
+                try:
+                    payload["paper"] = daily_paper(
+                        payload,
+                        report,
+                        bonds,
+                        indications if checks_complete else (),
+                        bcs,
+                        session.access_token,
+                        capital,
+                        PROJECT_ROOT / ".local" / "portfolio-history",
+                        TradeProposalPolicy.from_toml(POLICY_FILE).maximum_quote_age_seconds,
+                    )
+                except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError, OSError):
+                    # Preserve the analytical snapshot. Never silently reset a broken journal.
+                    payload["paper"] = {"status": "unavailable", "reason": "paper_input_or_history"}
             payload["trade_gate"].update(
                 {
                     "bcs_catalog_checks_complete": checks_complete,
@@ -581,6 +764,13 @@ def main(argv: list[str] | None = None) -> int:
         TradeProposalError,
     ) as error:
         print(f"Ошибка: {error}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError):
+        # State/network parsing failures may include sensitive source values.
+        print(
+            "Ошибка проверки данных или локального состояния; защита не подтверждена",
+            file=sys.stderr,
+        )
         return 2
     raise AssertionError("unreachable command")
 
@@ -644,6 +834,25 @@ def _configured_path_from_local_env(
     return path if path.is_absolute() else PROJECT_ROOT / path
 
 
+def _selected_manager_actions(args, report) -> tuple[tuple[str, Side], ...]:
+    if not args.recommended_buys:
+        return _parse_exact_actions(args)
+    if args.action or args.isin or args.side:
+        raise TradeProposalError("--recommended-buys cannot be mixed with explicit actions")
+    if not args.current_cash_only:
+        raise TradeProposalError("--recommended-buys requires --current-cash-only")
+    if report.data_failures:
+        raise TradeProposalError("source failures require review before selecting purchases")
+    actions = tuple(
+        (item.isin, Side.BUY)
+        for item in (*report.decisions, *report.new_bond_candidates)
+        if item.recommended_add_rub > 0
+    )
+    if not actions:
+        raise TradeProposalError("fresh recommendation has no funded purchases")
+    return actions
+
+
 def _parse_exact_actions(args) -> tuple[tuple[str, Side], ...]:
     raw_actions = args.action or []
     if raw_actions and (args.isin is not None or args.side is not None):
@@ -665,7 +874,7 @@ def _parse_exact_actions(args) -> tuple[tuple[str, Side], ...]:
     return ((args.isin.strip().upper(), Side(args.side)),)
 
 
-def _build_manager_report(snapshot, *, buy_availability=None):
+def _build_manager_report(snapshot, *, buy_availability=None, research_if_empty=False):
     investment_policy = InvestmentPolicy.from_toml(POLICY_FILE)
     audit = PortfolioAuditor(investment_policy).audit(snapshot)
     moex = MoexIssClient()
@@ -679,13 +888,39 @@ def _build_manager_report(snapshot, *, buy_availability=None):
         credit_policy,
         BondUniversePolicy.from_toml(POLICY_FILE),
         buy_availability=buy_availability,
-    ).screen(snapshot, bonds)
+    ).screen(snapshot, bonds, research_if_empty=research_if_empty)
     manager = PortfolioManager(
         investment_policy,
         ManagerPolicy.from_toml(POLICY_FILE),
     )
     report = manager.recommend(audit, bonds, credit, universe)
-    return investment_policy, audit, bonds, manager, report
+    dynamics = PortfolioAssetDynamicsAnalyzer(moex).analyze(snapshot, bonds)
+    context = collect_context(
+        moex,
+        snapshot,
+        bonds,
+        credit,
+        dynamics,
+        RiskReviewPolicy.from_toml(POLICY_FILE),
+        PROJECT_ROOT / ".local" / "state" / "risk-review.json",
+    )
+    report = manager.apply_contextual_risk(report, audit, bonds, context)
+    return investment_policy, audit, bonds, manager, report, dynamics, context
+
+
+def _public_signal_report(bonds):
+    from invest_agent.channel_watch import poll_channels
+
+    try:
+        return poll_channels(bonds, PROJECT_ROOT / ".local", now=datetime.now(UTC))
+    except (OSError, ValueError):
+        # Public commentary is optional context, never a blocker for portfolio facts.
+        return {
+            "checks": [{"status": "UNAVAILABLE"}],
+            "new_signals": [],
+            "recent_signals": [],
+            "limitation": "Публичные сигналы недоступны; анализ БКС и рынка продолжается",
+        }
 
 
 def _apply_bcs_manager_constraints(
@@ -699,6 +934,11 @@ def _apply_bcs_manager_constraints(
     include_planned_sale_proceeds=True,
     cash_override_rub=None,
     excluded_buy_isins=None,
+    maximum_buy_quote_age_seconds=None,
+    context=None,
+    indications=None,
+    advisory_only=False,
+    settlement_cash=None,
 ):
     verifier = BcsTradeVerifier(bcs)
     preliminary_checks = verifier.verify_manager_actions(
@@ -706,7 +946,37 @@ def _apply_bcs_manager_constraints(
         access_token,
         include_unallocated_buys=True,
     )
-    excluded = set() if excluded_buy_isins is None else excluded_buy_isins
+    if indications is not None:
+        indications.extend(preliminary_checks)
+    excluded = set(excluded_buy_isins or ())
+    funding = None
+    if advisory_only:
+        balances = settlement_cash or {}
+        available = min(report.cash_rub, balances.get("T1", Decimal(0)))
+        funding = max(Decimal(0), available) / Decimal("1.001")
+        # Restrict the cash recommendation to verified, two-sided T+1 indications.
+        # Keep the rest for analysis, without inventing tradable prices.
+        excluded.update(
+            c.isin
+            for c in preliminary_checks
+            if c.side is Side.BUY
+            and (
+                not c.class_code
+                or not c.class_code.startswith("TQ")
+                or c.blockers
+                or not c.bid
+                or not c.offer
+                or not 0 < c.bid <= c.offer
+                or _bcs_buy_lot_cost(c) is None
+            )
+        )
+        frozen = {
+            d.emitter_id
+            for d in report.decisions
+            if d.contextual_review and d.contextual_review["mode"] != "NORMAL"
+        }
+        excluded.update(c.isin for c in report.new_bond_candidates if c.emitter_id in frozen)
+    observed_now = datetime.now(UTC)
     constrained = manager.apply_bcs_buy_availability(
         report,
         audit,
@@ -714,19 +984,74 @@ def _apply_bcs_manager_constraints(
         {
             check.isin
             for check in preliminary_checks
-            if check.side is Side.BUY and check.broker_catalog_available
+            if check.side is Side.BUY
+            and check.broker_catalog_available
+            and (
+                maximum_buy_quote_age_seconds is None
+                or _fresh_buy_quote(
+                    check, observed_now, maximum_buy_quote_age_seconds, use_receipt=advisory_only
+                )
+            )
         }
         - excluded,
         include_planned_sale_proceeds=include_planned_sale_proceeds,
         cash_override_rub=cash_override_rub,
+        funding_limit_rub=funding,
         buy_lot_cost_rub={
             check.isin: lot_cost
             for check in preliminary_checks
             if check.side is Side.BUY and (lot_cost := _bcs_buy_lot_cost(check)) is not None
         },
     )
+    if context is not None:
+        constrained = manager.apply_contextual_risk(
+            constrained,
+            audit,
+            bonds,
+            context,
+            advisory_only=advisory_only,
+        )
+    if advisory_only:
+        # Retain paused candidates in the research output only, with zero sizing.
+        verified = {
+            c.isin for c in preliminary_checks if c.side is Side.BUY and c.broker_catalog_available
+        }
+        retained = {c.isin for c in constrained.new_bond_candidates}
+        watch = tuple(
+            replace(c, recommended_add_rub=Decimal(0), bcs_availability_verified=c.isin in verified)
+            for c in report.new_bond_candidates
+            if c.isin not in retained
+        )
+        constrained = replace(
+            constrained,
+            new_bond_candidates=constrained.new_bond_candidates + watch,
+        )
     checks = verifier.verify_manager_actions(constrained, access_token)
     return constrained, checks
+
+
+def _fresh_buy_quote(check, now, maximum_age_seconds, *, use_receipt=False):
+    if not check.trading_is_open or not check.quote_observed_at:
+        return False
+    try:
+        when = datetime.fromisoformat(check.quote_observed_at.replace("Z", "+00:00"))
+        if not use_receipt:
+            return -5 <= (now - when).total_seconds() <= maximum_age_seconds
+        from zoneinfo import ZoneInfo
+
+        receipt = getattr(check, "quote_received_at", None)
+        received = datetime.fromisoformat(receipt) if receipt else when
+        zone = ZoneInfo("Europe/Moscow")
+        if (
+            when.astimezone(zone).date() != now.astimezone(zone).date()
+            or (when - received).total_seconds() > 5
+            or (when - now).total_seconds() > 5
+        ):
+            return False
+        age = (now - received).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return -5 <= age <= maximum_age_seconds
 
 
 def _bcs_buy_available_isins(bcs, access_token, isins) -> set[str]:
@@ -837,6 +1162,7 @@ def _buy_bond_details(proposal) -> list[dict[str, object]]:
         isin = order.instrument_uid.rsplit(":", 1)[-1]
         bond = moex.fetch_bond(isin)
         schedule = moex.fetch_bond_schedule(isin)
+        indication, basis = market_yield(bond)
         market = bond.market
         today = schedule.fetched_at.date()
         coupons = [coupon for coupon in schedule.coupons if coupon.coupon_date >= today]
@@ -914,9 +1240,14 @@ def _buy_bond_details(proposal) -> list[dict[str, object]]:
                     ),
                     "f",
                 ),
-                "effective_yield_percent": _decimal_or_none(
-                    None if market is None else market.effective_yield_percent
+                "effective_yield_percent": _decimal_or_none(indication),
+                "yield_basis": basis,
+                "market_observed_at": (
+                    None
+                    if market is None or market.trade_moment is None
+                    else market.trade_moment.isoformat()
                 ),
+                "fetched_at": bond.fetched_at.isoformat(),
                 "duration_days": _decimal_or_none(None if market is None else market.duration_days),
                 "maturity_date": (
                     None
@@ -965,6 +1296,8 @@ def _public_order_list_payload(payload: dict[str, object]) -> dict[str, object]:
         "proposal_id",
         "proposal_digest",
         "portfolio_snapshot_digest",
+        "account_ref",
+        "holdings_digest",
         "created_at",
         "expires_at",
         "confirmation_examples",
@@ -980,6 +1313,16 @@ def _public_order_list_payload(payload: dict[str, object]) -> dict[str, object]:
         }
         for order in payload.get("orders", [])
     ]
+    bond_details = {item["isin"]: item for item in payload.get("buy_bond_details", [])}
+    for order in public["orders"]:
+        isin = str(order.get("instrument_uid", "")).rsplit(":", 1)[-1]
+        detail = bond_details.get(isin, {})
+        order["expected_yield_percent"] = detail.get("effective_yield_percent")
+        order["expected_yield_basis"] = detail.get("yield_basis") or (
+            "MOEX market indication, annualized, gross; not guaranteed"
+            if detail.get("effective_yield_percent") is not None
+            else "unavailable"
+        )
     public["state"] = "AWAITING_USER_DECISION"
     return public
 

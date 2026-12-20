@@ -55,8 +55,11 @@ class PrivateFileStoreTests(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
     def test_rejects_file_outside_approved_roots(self) -> None:
-        with self.assertRaisesRegex(SecretStoreError, "вне разрешённого"):
-            PrivateFileRefreshTokenStore(Path(__file__))
+        with (
+            tempfile.TemporaryDirectory() as allowed,
+            self.assertRaisesRegex(SecretStoreError, "вне разрешённого"),
+        ):
+            PrivateFileRefreshTokenStore(Path(__file__), allowed_roots=(Path(allowed),))
 
 
 if __name__ == "__main__":

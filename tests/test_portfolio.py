@@ -93,6 +93,12 @@ class PortfolioNormalizerTests(unittest.TestCase):
         self.assertEqual(income["unrealized_pl_rub"], Decimal("2500"))
         self.assertEqual(income["accrued_income_rub"], Decimal("2500"))
 
+    def test_cash_cannot_mix_accounts_across_terms(self):
+        payload = fixture()
+        payload["positions"].append(dict(payload["positions"][0], term="T1", agreementId="other"))
+        with self.assertRaises(PortfolioContractError):
+            self.normalizer.cash_by_settlement_term(payload)
+
     def test_currency_without_board_is_hold_only(self) -> None:
         payload = fixture()
         usd = deepcopy(payload["positions"][0])  # type: ignore[index]

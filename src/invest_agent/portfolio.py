@@ -143,9 +143,13 @@ class BcsPortfolioNormalizer:
         if not isinstance(raw_positions, list):
             raise PortfolioContractError("BCS portfolio field 'positions' must be an array")
         cash: defaultdict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+        agreements = set()
         for index, raw in enumerate(raw_positions):
             if not isinstance(raw, dict):
                 raise PortfolioContractError(f"positions[{index}] must be an object")
+            agreements.add(self._required_text(raw, "agreementId", index))
+            if len(agreements) != 1:
+                raise PortfolioContractError("settlement terms refer to different agreements")
             instrument_type = self._instrument_type(raw)
             if not self._is_ruble_cash(raw, instrument_type):
                 continue

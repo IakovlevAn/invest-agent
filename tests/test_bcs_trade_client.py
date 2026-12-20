@@ -58,6 +58,18 @@ def order() -> OrderIntent:
 
 
 class BcsTradeClientTests(unittest.TestCase):
+    def test_no_blind_retry_if_create_response_is_uncertain(self):
+        for status in (429, 503):
+            transport = FakeTransport([json_response(status, {})])
+            client = BcsTradeClient(transport=transport, now=lambda: NOW)
+            with self.assertRaises(BcsApiError):
+                client.create_limit_order(
+                    BcsAccessToken("test", NOW + timedelta(hours=1)),
+                    order=order(),
+                    client_order_id=ORDER_CLIENT_ID,
+                )
+            self.assertEqual(len(transport.calls), 1)
+
     def test_exchanges_only_trade_token_without_order_request(self) -> None:
         transport = FakeTransport(
             [

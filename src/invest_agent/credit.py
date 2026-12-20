@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from invest_agent.bond_report import BondMarketReport, EnrichedBondPosition
+from invest_agent.market.moex import MOSCOW_TZ
 from invest_agent.ratings.cbr import (
     CBR_RATINGS_URL,
     CbrRatingAction,
@@ -67,6 +68,61 @@ class CreditRatingEvidence:
     action: CbrRatingAction
     band: RatingBand
     status: str
+
+
+@dataclass(frozen=True, slots=True)
+class RatingEvent:
+    """Keep the original agency decision and date attached to each signal."""
+
+    code: str
+    rating: CreditRatingEvidence
+
+    def recent(self, as_of: date) -> bool:
+        return 0 <= (as_of - self.rating.action.release_date).days <= 30
+
+    def as_dict(self, as_of: date) -> dict[str, Any]:
+        action = self.rating.action
+        return {
+            "code": self.code,
+            "scope": self.rating.scope,
+            "object_id": action.object_id,
+            "agency": action.agency,
+            "isin": action.isin,
+            "release_date": action.release_date.isoformat(),
+            "recent_30d": self.recent(as_of),
+            "rating_action": action.rating_action,
+            "outlook": action.outlook,
+            "release_url": action.release_url,
+        }
+
+
+def rating_events(
+    ratings: tuple[CreditRatingEvidence, ...],
+    as_of: date,
+) -> tuple[RatingEvent, ...]:
+    """Classify each latest agency/object action independently, keeping raw history."""
+    events = []
+    current = [r for r in ratings if r.status == "CURRENT" and r.action.release_date <= as_of]
+    for rating in ratings:
+        action = rating.action
+        if action.release_date > as_of:
+            continue
+        if rating.status == "WITHDRAWN":
+            withdrawal = RatingEvent("RATING_WITHDRAWN", rating)
+            # Keep recent withdrawals even alongside an active rating. An older
+            # withdrawal remains visible in the passport, and still matters if
+            # there is no more recent current opinion on the issuer or issue.
+            if withdrawal.recent(as_of) or not any(
+                r.action.release_date > action.release_date for r in current
+            ):
+                events.append(withdrawal)
+        elif rating.status == "CURRENT":
+            downgrade = _downgrade_signal(action)
+            if _is_watch_or_adverse_outlook(action) or downgrade == "RATING_WATCH":
+                events.append(RatingEvent("RATING_WATCH", rating))
+            if downgrade == "RATING_DOWNGRADE":
+                events.append(RatingEvent("RATING_DOWNGRADE", rating))
+    return tuple(events)
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +247,7 @@ class CreditPortfolioAnalyzer:
 
     def analyze(self, bond_report: BondMarketReport) -> CreditPortfolioReport:
         fetched_at = self._now()
+        as_of = fetched_at.astimezone(MOSCOW_TZ).date()
         inn_cache: dict[str, _LookupResult] = {}
         isin_cache: dict[str, _LookupResult] = {}
         failures: list[CreditAnalysisFailure] = [
@@ -265,15 +322,15 @@ class CreditPortfolioAnalyzer:
                     )
                 )
 
-            issuer_actions = _issuer_actions(issuer_result.actions, inn)
-            issue_actions = _issue_actions(issue_result.actions, isin)
+            issuer_actions = _issuer_actions(issuer_result.actions, inn, as_of)
+            issue_actions = _issue_actions(issue_result.actions, isin, as_of)
             ratings = _rating_evidence(issuer_actions, issue_actions)
             passport = _passport(
                 record,
                 ratings=ratings,
                 issuer_lookup_complete=issuer_result.error is None,
                 issue_lookup_complete=issue_result.error is None,
-                as_of=fetched_at.date(),
+                as_of=as_of,
                 max_age_days=self._policy.rating_max_age_days,
             )
             passports.append(passport)
@@ -382,20 +439,26 @@ def render_credit_report_text(report: CreditPortfolioReport) -> str:
 def _issuer_actions(
     actions: tuple[CbrRatingAction, ...],
     inn: str | None,
+    as_of: date,
 ) -> tuple[CbrRatingAction, ...]:
     if inn is None:
         return ()
     return _latest_actions(
-        action for action in actions if action.inn == inn and action.isin is None
+        action
+        for action in actions
+        if action.inn == inn and action.isin is None and action.release_date <= as_of
     )
 
 
 def _issue_actions(
     actions: tuple[CbrRatingAction, ...],
     isin: str,
+    as_of: date,
 ) -> tuple[CbrRatingAction, ...]:
     return _latest_actions(
-        action for action in actions if action.isin is not None and action.isin.upper() == isin
+        action
+        for action in actions
+        if action.isin is not None and action.isin.upper() == isin and action.release_date <= as_of
     )
 
 
@@ -503,17 +566,19 @@ def _passport(
                 message=f"все текущие рейтинговые действия старше {max_age_days} дней",
             )
         )
-    watched = [rating for rating in current if _is_watch_or_adverse_outlook(rating.action)]
-    if watched:
+    event_codes = {event.code for event in rating_events(ratings, as_of)}
+    if "RATING_WATCH" in event_codes:
         signals.append(
             CreditSignal(
                 code="RATING_WATCH",
                 severity=SignalSeverity.WARNING,
-                message="прогноз негативный/развивающийся либо рейтинг помещён на пересмотр",
+                message=(
+                    "прогноз негативный/развивающийся/неопределённый "
+                    "либо рейтинг находится под наблюдением или на пересмотре"
+                ),
             )
         )
-    downgraded = [rating for rating in current if _is_downgrade(rating.action)]
-    if downgraded:
+    if "RATING_DOWNGRADE" in event_codes:
         signals.append(
             CreditSignal(
                 code="RATING_DOWNGRADE",
@@ -550,12 +615,12 @@ def _passport(
                 ),
             )
         )
-    if any(rating.status == "WITHDRAWN" for rating in ratings):
+    if "RATING_WITHDRAWN" in event_codes:
         signals.append(
             CreditSignal(
                 code="RATING_WITHDRAWN",
-                severity=SignalSeverity.INFO,
-                message="одно из агентств отозвало рейтинг эмитента или точного текущего выпуска",
+                severity=SignalSeverity.WARNING,
+                message="агентство отозвало рейтинг эмитента или выпуска, нужна проверка причины",
             )
         )
     signals.sort(key=lambda item: (_severity_rank(item.severity), item.code))
@@ -579,36 +644,51 @@ def _is_withdrawn(action: CbrRatingAction) -> bool:
 
 
 def _is_watch_or_adverse_outlook(action: CbrRatingAction) -> bool:
-    outlook = (action.outlook or "").casefold()
+    outlook = (action.outlook or "").casefold().replace("ё", "е")
     if any(
         marker in outlook
         for marker in (
             "негатив",
             "развива",
+            "неопредел",
             "develop",
             "negative",
+            "uncertain",
+            "indeterminate",
         )
     ):
         return True
-    rating_action = action.rating_action.casefold()
-    removed = any(marker in rating_action for marker in ("снят", "выведен", "removed"))
-    active_watch = any(
-        marker in rating_action
-        for marker in (
-            "помещен под наблюден",
-            "помещён под наблюден",
-            "помещен на пересмотр",
-            "помещён на пересмотр",
-            "under review",
-            "placed on watch",
+    for text in (outlook, action.rating_action.casefold().replace("ё", "е")):
+        removed = any(marker in text for marker in ("снят", "выведен", "removed"))
+        active_watch = any(
+            marker in text
+            for marker in (
+                "под наблюден",
+                "на пересмотр",
+                "under review",
+                "under observation",
+                "watch",
+            )
         )
-    )
-    return active_watch and not removed
+        if active_watch and not removed:
+            return True
+    return False
 
 
-def _is_downgrade(action: CbrRatingAction) -> bool:
-    text = action.rating_action.casefold()
-    return "пониж" in text or "downgrad" in text
+def _downgrade_signal(action: CbrRatingAction) -> str | None:
+    """A possible downgrade or a lower outlook is a warning, not a rating cut."""
+    text = action.rating_action.casefold().replace("ё", "е")
+    if "пониж" not in text and "downgrad" not in text:
+        return None
+    if re.search(
+        r"\b(?:возмож\w*|вероят\w*|риск\w*|угроз\w*|потенциал\w*|не)\s+(?:\w+\s+)?пониж"
+        r"|пониж\w*\s+прогноз|прогноз\w*\s+пониж"
+        r"|\b(?:potential|possible|for|may|could|not|outlook)\s+(?:\w+\s+)?downgrad"
+        r"|downgrad\w*\s+(?:the\s+)?outlook",
+        text,
+    ):
+        return "RATING_WATCH"
+    return "RATING_DOWNGRADE"
 
 
 def _passport_as_dict(passport: CreditPassport) -> dict[str, Any]:

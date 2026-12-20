@@ -10,7 +10,7 @@ import math
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -130,6 +130,7 @@ class BcsQuote:
     last: Decimal | None
     bid_yield: Decimal | None
     offer_yield: Decimal | None
+    received_at: datetime | None = None
 
     @property
     def trading_is_open(self) -> bool:
@@ -149,6 +150,7 @@ class BcsOrderBook:
     observed_at: datetime
     bids: tuple[BcsOrderBookLevel, ...]
     asks: tuple[BcsOrderBookLevel, ...]
+    received_at: datetime | None = None
 
     @property
     def best_bid(self) -> Decimal | None:
@@ -257,20 +259,36 @@ class BcsReadClient:
         normalized = tuple(dict.fromkeys(isin.strip().upper() for isin in isins if isin.strip()))
         if not normalized or len(normalized) > 100:
             raise ValueError("between one and 100 ISINs are required")
-        response = self._request_with_retry(
-            operation="instruments-by-isins",
-            method="POST",
-            url=INSTRUMENTS_BY_ISINS_URL,
-            headers=self._authorized_headers(access_token, json_body=True),
-            body=json.dumps({"isins": list(normalized)}, separators=(",", ":")).encode("utf-8"),
-        )
-        payload = self._json_value(response, operation="instruments-by-isins")
-        if not isinstance(payload, list):
-            raise BcsApiError("instruments-by-isins-invalid-contract", response.status)
-        instruments = tuple(
-            self._parse_instrument(item, response.status, index)
-            for index, item in enumerate(payload)
-        )
+        instruments: list[BcsInstrument] = []
+        seen: set[tuple[str, str, str]] = set()
+        page_size = 100
+        for page in range(100):
+            query = urllib.parse.urlencode({"size": page_size, "page": page})
+            response = self._request_with_retry(
+                operation="instruments-by-isins",
+                method="POST",
+                url=f"{INSTRUMENTS_BY_ISINS_URL}?{query}",
+                headers=self._authorized_headers(access_token, json_body=True),
+                body=json.dumps({"isins": list(normalized)}, separators=(",", ":")).encode(),
+            )
+            payload = self._json_value(response, operation="instruments-by-isins")
+            if not isinstance(payload, list) or len(payload) > page_size:
+                raise BcsApiError("instruments-by-isins-invalid-contract", response.status)
+            current = tuple(
+                self._parse_instrument(item, response.status, index)
+                for index, item in enumerate(payload)
+            )
+            if any(item.isin not in normalized for item in current):
+                raise BcsApiError("instruments-by-isins-unexpected-isin", response.status)
+            identities = {(item.isin, item.ticker, item.primary_board) for item in current}
+            if current and not identities - seen:
+                raise BcsApiError("instruments-by-isins-nonadvancing-page", response.status)
+            seen.update(identities)
+            instruments.extend(current)
+            if len(payload) < page_size:
+                break
+        else:
+            raise BcsApiError("instruments-by-isins-page-limit", None)
         by_isin: dict[str, list[BcsInstrument]] = {}
         for instrument in instruments:
             by_isin.setdefault(instrument.isin, []).append(instrument)
@@ -312,8 +330,10 @@ class BcsReadClient:
         records = payload.get("records")
         if not isinstance(records, list):
             raise BcsApiError("quotes-invalid-contract", response.status)
+        received_at = self._now()
         return tuple(
-            self._parse_quote(item, response.status, index) for index, item in enumerate(records)
+            replace(self._parse_quote(item, response.status, index), received_at=received_at)
+            for index, item in enumerate(records)
         )
 
     def fetch_order_book(
@@ -340,7 +360,7 @@ class BcsReadClient:
             headers=self._authorized_headers(access_token),
         )
         payload = self._json_object(response, operation="order-book")
-        return self._parse_order_book(payload, response.status)
+        return replace(self._parse_order_book(payload, response.status), received_at=self._now())
 
     def _request_with_retry(
         self,

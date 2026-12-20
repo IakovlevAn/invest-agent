@@ -25,7 +25,9 @@ from invest_agent.credit import (
     RatingBand,
     SignalSeverity,
 )
+from invest_agent.market.moex import MoexBondSnapshot
 from invest_agent.policy import InvestmentPolicy
+from invest_agent.risk_context import RiskContext
 from invest_agent.universe import BondUniverseReport
 
 
@@ -152,6 +154,7 @@ class BondManagerDecision:
     reasons: tuple[str, ...]
     exit_triggers: tuple[str, ...]
     credit_warning: bool = False
+    contextual_review: dict | None = None
 
     @property
     def risk_return_score(self) -> Decimal | None:
@@ -185,6 +188,7 @@ class NewBondManagerDecision:
     moex_security_url: str
     moex_market_url: str
     list_level: int = 2
+    observation: MoexBondSnapshot | None = None
 
     @property
     def risk_return_score(self) -> Decimal:
@@ -235,6 +239,16 @@ class PortfolioManagerReport:
     universe_coarse_eligible_count: int
     universe_detailed_count: int
     universe_rejection_counts: tuple[tuple[str, int], ...]
+    risk_context: dict | None = None
+    cash_watch: tuple[dict, ...] = ()
+
+    @property
+    def credit_stress_loss_rub(self) -> Decimal:
+        """Scenario loss in rubles, distinct from flagged-position exposure."""
+        return sum(
+            (item.market_value_rub * item.stress_loss_fraction for item in self.decisions),
+            Decimal("0"),
+        )
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -265,8 +279,29 @@ class PortfolioManagerReport:
                 "stressed_credit_share_of_bonds": _decimal_text(
                     self.stressed_credit_share_of_bonds
                 ),
+                "flagged_credit_exposure_share_of_bonds": _decimal_text(
+                    _share(
+                        sum(
+                            (
+                                item.market_value_rub
+                                for item in self.decisions
+                                if item.credit_warning or item.action is ManagerAction.URGENT_REVIEW
+                            ),
+                            Decimal("0"),
+                        ),
+                        self.bond_value_rub,
+                    )
+                ),
+                "credit_stress_loss_rub": _decimal_text(self.credit_stress_loss_rub),
+                "credit_stress_loss_share_of_bonds": _decimal_text(
+                    _share(self.credit_stress_loss_rub, self.bond_value_rub)
+                ),
+                "credit_stress_loss_share_of_managed": _decimal_text(
+                    _share(self.credit_stress_loss_rub, self.managed_value_rub)
+                ),
             },
             "primary_action": self.primary_action,
+            "risk_context": self.risk_context,
             "decisions": [_decision_as_dict(decision) for decision in self.decisions],
             "new_bond_candidates": [
                 _new_candidate_as_dict(candidate) for candidate in self.new_bond_candidates
@@ -277,10 +312,12 @@ class PortfolioManagerReport:
                 "detailed_count": self.universe_detailed_count,
                 "selected_count": len(self.new_bond_candidates),
                 "rejection_counts": dict(self.universe_rejection_counts),
+                "cash_watch": list(self.cash_watch),
             },
             "scenarios": [_scenario_as_dict(scenario) for scenario in self.scenarios],
             "data_failures": list(self.data_failures),
             "model_boundaries": [
+                "legacy stressed_credit_share_of_bonds measures flagged exposure, not stress loss",
                 "MOEX yield is a market indication, not a guaranteed return",
                 "floaters without a rate scenario have no comparable expected yield",
                 "rating bands are diagnostic classes, not default probabilities",
@@ -335,17 +372,11 @@ class PortfolioManager:
             for record in bonds.positions
         ]
         new_candidates = _new_candidate_decisions(universe, self._manager_policy)
-        decisions = self._apply_risk_adjusted_issuer_limits(
-            decisions,
-            bonds,
-            new_candidates,
-        )
-        planned_sale_proceeds = _planned_sale_proceeds(decisions)
-        decisions, new_candidates = self._allocate_cash(
+        decisions, new_candidates = self._plan_allocations(
             decisions,
             new_candidates,
             bonds,
-            audit.cash_rub + planned_sale_proceeds,
+            audit.cash_rub,
             audit.managed_value_rub,
         )
         current_yield, yield_coverage = _comparable_yield(bonds.positions)
@@ -395,6 +426,7 @@ class PortfolioManager:
             comparable_yield_coverage_share=yield_coverage,
             stressed_credit_share_of_bonds=stressed_share,
             primary_action=primary_action,
+            cash_watch=universe.cash_watch if universe else (),
             decisions=tuple(sorted(decisions, key=_decision_sort_key)),
             new_bond_candidates=tuple(
                 sorted(
@@ -432,17 +464,23 @@ class PortfolioManager:
         include_planned_sale_proceeds: bool = True,
         cash_override_rub: Decimal | None = None,
         buy_lot_cost_rub: dict[str, Decimal] | None = None,
+        funding_limit_rub: Decimal | None = None,
     ) -> PortfolioManagerReport:
         decisions = [
             replace(
                 decision,
                 action=(
                     ManagerAction.DO_NOT_ADD
-                    if decision.action is ManagerAction.ADD_CANDIDATE
-                    and decision.isin not in available_buy_isins
+                    if decision.action is ManagerAction.REDUCE_RISK
+                    or (
+                        decision.action is ManagerAction.ADD_CANDIDATE
+                        and decision.isin not in available_buy_isins
+                    )
                     else decision.action
                 ),
                 recommended_add_rub=Decimal("0"),
+                recommended_reduce_rub=Decimal("0"),
+                recommended_reduce_units=0,
                 reasons=(
                     tuple(
                         dict.fromkeys(
@@ -469,19 +507,30 @@ class PortfolioManager:
             if candidate.isin in available_buy_isins
         ]
         base_cash = report.cash_rub if cash_override_rub is None else cash_override_rub
-        decisions, candidates = self._allocate_cash(
+        cash_delta = base_cash - audit.cash_rub
+        effective_audit = replace(
+            audit,
+            cash_rub=base_cash,
+            total_value_rub=audit.total_value_rub + cash_delta,
+            managed_value_rub=audit.managed_value_rub + cash_delta,
+            bond_share_managed=_share(bonds.bond_value_rub, audit.managed_value_rub + cash_delta),
+            bond_target_gap_rub=max(
+                Decimal("0"),
+                (audit.managed_value_rub + cash_delta) * self._investment_policy.target_bond_share
+                - bonds.bond_value_rub,
+            ),
+        )
+        decisions, candidates = self._plan_allocations(
             decisions,
             candidates,
             bonds,
-            base_cash
-            + (
-                _planned_sale_proceeds(decisions) if include_planned_sale_proceeds else Decimal("0")
-            ),
-            report.managed_value_rub,
+            base_cash if funding_limit_rub is None else min(base_cash, funding_limit_rub),
+            effective_audit.managed_value_rub,
+            include_planned_sale_proceeds=include_planned_sale_proceeds,
             buy_lot_cost_rub=buy_lot_cost_rub,
         )
         scenarios = self._scenarios(
-            audit,
+            effective_audit,
             bonds,
             decisions,
             candidates,
@@ -490,6 +539,7 @@ class PortfolioManager:
         return replace(
             report,
             cash_rub=base_cash,
+            current_bond_share_managed=effective_audit.bond_share_managed,
             managed_value_rub=report.managed_value_rub + base_cash - report.cash_rub,
             total_value_rub=report.total_value_rub + base_cash - report.cash_rub,
             decisions=tuple(sorted(decisions, key=_decision_sort_key)),
@@ -501,6 +551,281 @@ class PortfolioManager:
             ),
             scenarios=scenarios,
             primary_action=_primary_action(decisions, candidates),
+        )
+
+    def apply_contextual_risk(
+        self,
+        report: PortfolioManagerReport,
+        audit: PortfolioAudit,
+        bonds: BondMarketReport,
+        context: RiskContext,
+        *,
+        advisory_only: bool = False,
+    ) -> PortfolioManagerReport:
+        """Re-evaluate risk before sizing; thresholds never set a sale fraction."""
+        if context.observed_at != report.portfolio_as_of:
+            raise ValueError("risk context does not match the portfolio")
+        assessments = {a["isin"]: a for a in context.assessments}
+        decisions = []
+        review_modes = {
+            "DATA_REVIEW",
+            "ISSUER_REVIEW",
+            "EVIDENCE_CONFLICT",
+            "OWNER_EXIT_PENDING",
+            "PROTECTION_REVIEW",
+            "PERSISTENT_DISLOCATION",
+            "CREDIT_DETERIORATION",
+            "CRITICAL_PROTECTION",
+        }
+        reduction_modes = {
+            "VERIFIED_DEFAULT",
+            "ANALYST_PLAN",
+            "ANALYST_EXIT",
+        }
+        for original in report.decisions:
+            a = assessments.get(original.isin)
+            if a is None:
+                decisions.append(original)
+                continue
+            a = {
+                **a,
+                "existing_critical_review": (
+                    a.get("existing_critical_review", False)
+                    or (original.contextual_review or {}).get("existing_critical_review", False)
+                    or (
+                        original.action is ManagerAction.URGENT_REVIEW
+                        and original.contextual_review is None
+                    )
+                ),
+            }
+            mode = a["mode"]
+            # Uncalibrated 35%/50% scenarios explain sensitivity; they cannot
+            # determine sale quantities or overwrite rating-based risk estimates.
+            stress = Decimal("1") if mode == "VERIFIED_DEFAULT" else original.stress_loss_fraction
+            a["diagnostic_stress_loss_rub"] = str(
+                original.market_value_rub * max(stress, Decimal(a["stress_floor"] or "0"))
+            )
+            a["diagnostic_stress_is_not_sizing_input"] = True
+            reasons = tuple(dict.fromkeys((*original.reasons, *a["reasons"])))
+            updated = replace(
+                original,
+                stress_loss_fraction=stress,
+                contextual_review=a,
+                reasons=reasons,
+            )
+            if (
+                advisory_only
+                and not context.limitations
+                and not report.data_failures
+                and is_local_attention(original, a)
+            ):
+                # Keep the alert and its issuer-wide purchase freeze. Never
+                # change proposal/approval eligibility on an advisory run.
+                updated = replace(
+                    updated,
+                    action=ManagerAction.DO_NOT_ADD,
+                    contextual_review={**a, "scope": "ISSUER_ONLY"},
+                    recommended_add_rub=Decimal("0"),
+                    recommended_reduce_rub=Decimal("0"),
+                    recommended_reduce_units=0,
+                )
+            elif mode in {"OWNER_EXIT_PENDING", "OWNER_HOLD_EXCEPTION", "EVIDENCE_CONFLICT"}:
+                updated = replace(
+                    updated,
+                    action=ManagerAction.URGENT_REVIEW,
+                    recommended_add_rub=Decimal("0"),
+                    recommended_reduce_rub=Decimal("0"),
+                    recommended_reduce_units=0,
+                )
+            elif original.action is ManagerAction.URGENT_REVIEW or a["existing_critical_review"]:
+                # A price interpretation never suppresses an existing critical flag.
+                updated = replace(
+                    updated,
+                    action=ManagerAction.URGENT_REVIEW,
+                    recommended_add_rub=Decimal("0"),
+                    recommended_reduce_rub=Decimal("0"),
+                    recommended_reduce_units=0,
+                )
+            elif mode in review_modes or mode in reduction_modes:
+                updated = replace(
+                    updated,
+                    action=ManagerAction.URGENT_REVIEW,
+                    recommended_add_rub=Decimal("0"),
+                    recommended_reduce_rub=Decimal("0"),
+                    recommended_reduce_units=0,
+                )
+            elif mode == "MARKET_REVIEW":
+                updated = replace(
+                    updated,
+                    action=(
+                        original.action
+                        if original.recommended_reduce_rub > 0
+                        else ManagerAction.DO_NOT_ADD
+                    ),
+                    recommended_add_rub=Decimal("0"),
+                )
+            decisions.append(updated)
+
+        # Discretionary defensive tranches are source-backed analyst plans with
+        # a fixed target remainder. No stop threshold prescribes 50% or 100% sales.
+        for i, decision in enumerate(decisions):
+            a = decision.contextual_review
+            if not a or a["mode"] not in reduction_modes:
+                continue
+            if (a["existing_critical_review"] or "MOEX_DEFAULT_FLAG" in a["rating_signals"]) and (
+                a["mode"] != "VERIFIED_DEFAULT"
+            ):
+                continue
+            plan = a.get("position_plan")
+            current_quantity = Decimal(a["total_quantity"])
+            target_quantity = (
+                Decimal("0")
+                if a["mode"] == "VERIFIED_DEFAULT"
+                else Decimal(str(plan["target_quantity"]))
+            )
+            required_units = max(0, int(current_quantity - target_quantity))
+            # A reviewed hold or completed tranche submits no order. Requiring
+            # sale liquidity for it would reopen a completed issuer review.
+            # Nonzero reductions and critical/default guards stay fail-closed.
+            if required_units > 0 and (
+                not a["liquidity"]["whole_position_exit_capacity_verified"]
+                or decision.available_units <= 0
+                or decision.estimated_unit_value_rub <= 0
+            ):
+                continue
+            units = min(
+                int(decision.available_units),
+                required_units,
+            )
+            reduction = min(decision.market_value_rub, units * decision.estimated_unit_value_rub)
+            a = {
+                **a,
+                "target_remaining_units": str(target_quantity),
+                "target_reduction_rub": str(reduction),
+                "target_reduction_units": units,
+                "sizing_basis": "source-backed analyst target remainder",
+                "plan_completed": current_quantity <= target_quantity,
+            }
+            action = ManagerAction.REDUCE_RISK if units > 0 else ManagerAction.DO_NOT_ADD
+            decisions[i] = replace(
+                decision,
+                action=action,
+                recommended_reduce_units=units,
+                recommended_reduce_rub=reduction,
+                contextual_review=a,
+                reasons=tuple(
+                    dict.fromkeys(
+                        (
+                            *decision.reasons,
+                            f"целевой остаток после разбора {target_quantity} шт.; "
+                            f"сократить {units} шт.",
+                        )
+                    )
+                ),
+            )
+
+        stressed_issuers = {
+            d.emitter_id
+            for d in decisions
+            if d.contextual_review and d.contextual_review["mode"] != "NORMAL"
+        }
+        # No buying another issue of an issuer undergoing review.
+        decisions = [
+            replace(d, action=ManagerAction.DO_NOT_ADD, recommended_add_rub=Decimal("0"))
+            if d.emitter_id in stressed_issuers and d.action is ManagerAction.ADD_CANDIDATE
+            else d
+            for d in decisions
+        ]
+        candidates = [
+            replace(c, recommended_add_rub=Decimal("0")) if c.emitter_id in stressed_issuers else c
+            for c in report.new_bond_candidates
+        ]
+        # Re-plan purchases only after updated reductions and scenario haircuts.
+        # Unresolved evidence/execution reviews take priority over new risk.
+        if any(d.action is ManagerAction.URGENT_REVIEW for d in decisions):
+            decisions = [replace(d, recommended_add_rub=Decimal("0")) for d in decisions]
+            candidates = [replace(c, recommended_add_rub=Decimal("0")) for c in candidates]
+        else:
+            # Keep already broker-verified buys only if they remain within limits.
+            # Clearing them on reductions prevents sales being paired with stale
+            # allocations; reinvestment follows a fresh snapshot after fills.
+            if any(d.recommended_reduce_rub > 0 for d in decisions):
+                decisions = [replace(d, recommended_add_rub=Decimal("0")) for d in decisions]
+                candidates = [replace(c, recommended_add_rub=Decimal("0")) for c in candidates]
+        decisions = [
+            replace(
+                d,
+                contextual_review={
+                    **d.contextual_review,
+                    "alternatives": {
+                        "hold_further_stress_loss_rub": str(
+                            d.market_value_rub * d.stress_loss_fraction
+                        ),
+                        "after_reduction_further_stress_loss_rub": str(
+                            max(Decimal("0"), d.market_value_rub - d.recommended_reduce_rub)
+                            * d.stress_loss_fraction
+                        ),
+                        "full_exit_reference_value_rub": str(d.market_value_rub),
+                        "sale_proceeds_are_estimates": True,
+                        "cash_received_only_after_broker_fills": True,
+                    },
+                    "default_exit_units": int(d.available_units)
+                    if d.contextual_review["mode"] in {"ANALYST_EXIT", "VERIFIED_DEFAULT"}
+                    else None,
+                },
+            )
+            if d.contextual_review
+            else d
+            for d in decisions
+        ]
+        effective_audit = replace(
+            audit,
+            cash_rub=report.cash_rub,
+            managed_value_rub=report.managed_value_rub,
+            total_value_rub=report.total_value_rub,
+            bond_share_managed=report.current_bond_share_managed,
+        )
+        scenarios = self._scenarios(
+            effective_audit,
+            bonds,
+            decisions,
+            candidates,
+            current_yield=report.current_comparable_bond_yield_percent,
+        )
+        stressed_value = sum(
+            (
+                d.market_value_rub
+                for d in decisions
+                if d.action in {ManagerAction.URGENT_REVIEW, ManagerAction.REDUCE_RISK}
+            ),
+            Decimal("0"),
+        )
+        return replace(
+            report,
+            decisions=tuple(sorted(decisions, key=_decision_sort_key)),
+            new_bond_candidates=tuple(candidates),
+            scenarios=scenarios,
+            stressed_credit_share_of_bonds=_share(stressed_value, bonds.bond_value_rub),
+            primary_action=_primary_action(decisions, candidates),
+            risk_context={
+                **context.as_dict(),
+                "portfolio_risk": {
+                    "maximum_stress_loss_rub": str(
+                        report.managed_value_rub * self._investment_policy.maximum_drawdown
+                    ),
+                    "after_reductions_stress_loss_rub": str(
+                        sum(
+                            (
+                                max(Decimal("0"), d.market_value_rub - d.recommended_reduce_rub)
+                                * d.stress_loss_fraction
+                                for d in decisions
+                            ),
+                            Decimal("0"),
+                        )
+                    ),
+                    "stress_assumptions_are_uncalibrated_scenarios": True,
+                },
+            },
         )
 
     def _decision(
@@ -583,6 +908,12 @@ class PortfolioManager:
                 action = ManagerAction.ADD_CANDIDATE
                 reasons.append("доходность входит в допустимый диапазон портфельной стратегии")
                 reasons.append("текущий рейтинг не находится в спекулятивной зоне")
+            elif comparable_yield > self._manager_policy.maximum_add_yield_percent:
+                action = ManagerAction.DO_NOT_ADD
+                reasons.append(
+                    "доходность выше тактического потолка и требует проверки "
+                    "кредитного риска и ликвидности"
+                )
             else:
                 action = ManagerAction.HOLD
                 reasons.append("доходность ниже тактической цели, но позиция может снижать риск")
@@ -727,6 +1058,72 @@ class PortfolioManager:
                 )
         return updated
 
+    def _plan_allocations(
+        self,
+        decisions: list[BondManagerDecision],
+        candidates: list[NewBondManagerDecision],
+        bonds: BondMarketReport,
+        cash_rub: Decimal,
+        managed_value_rub: Decimal,
+        *,
+        include_planned_sale_proceeds: bool = True,
+        buy_lot_cost_rub: dict[str, Decimal] | None = None,
+    ) -> tuple[list[BondManagerDecision], list[NewBondManagerDecision]]:
+        """Prefer funded purchases if they cure issuer limits without sales.
+
+        Recompute after broker availability and lot prices: hypothetical or
+        unavailable purchases must never excuse a required risk reduction.
+        """
+        cash_decisions, cash_candidates = self._allocate_cash(
+            decisions,
+            candidates,
+            bonds,
+            cash_rub,
+            managed_value_rub,
+            buy_lot_cost_rub=buy_lot_cost_rub,
+        )
+        invested = sum(
+            (item.recommended_add_rub for item in (*cash_decisions, *cash_candidates)),
+            Decimal("0"),
+        )
+        if invested > 0 and not any(
+            item.action is ManagerAction.URGENT_REVIEW for item in decisions
+        ):
+            values: dict[int, Decimal] = {}
+            stresses: dict[int, Decimal] = {}
+            for item in (*cash_decisions, *cash_candidates):
+                value = item.recommended_add_rub
+                if isinstance(item, BondManagerDecision):
+                    value += item.market_value_rub
+                values[item.emitter_id] = values.get(item.emitter_id, Decimal("0")) + value
+                stresses[item.emitter_id] = (
+                    stresses.get(item.emitter_id, Decimal("0")) + value * item.stress_loss_fraction
+                )
+            limit = (bonds.bond_value_rub + invested) * (
+                self._manager_policy.max_bond_issuer_share_after_add
+            )
+            checked_issuers = {
+                item.emitter_id
+                for item in cash_decisions
+                if item.credit_warning or item.recommended_add_rub > 0
+            } | {item.emitter_id for item in cash_candidates if item.recommended_add_rub > 0}
+            if all(
+                values[issuer] <= limit
+                and stresses[issuer] <= limit * self._investment_policy.maximum_drawdown
+                for issuer in checked_issuers
+            ):
+                return cash_decisions, cash_candidates
+        reduced = self._apply_risk_adjusted_issuer_limits(decisions, bonds, candidates)
+        sales = _planned_sale_proceeds(reduced) if include_planned_sale_proceeds else Decimal("0")
+        return self._allocate_cash(
+            reduced,
+            candidates,
+            bonds,
+            cash_rub + sales,
+            managed_value_rub,
+            buy_lot_cost_rub=buy_lot_cost_rub,
+        )
+
     def _allocate_cash(
         self,
         decisions: list[BondManagerDecision],
@@ -761,9 +1158,12 @@ class PortfolioManager:
                 item[2].ticker,
             )
         )
-        issuer_values = {
-            exposure.emitter_id: exposure.value_rub for exposure in bonds.issuer_exposures
-        }
+        issuer_values: dict[int, Decimal] = {}
+        for decision in decisions:
+            issuer_values[decision.emitter_id] = issuer_values.get(
+                decision.emitter_id, Decimal("0")
+            ) + max(Decimal("0"), decision.market_value_rub - decision.recommended_reduce_rub)
+        projected_bond_value = bonds.bond_value_rub - _planned_sale_proceeds(decisions)
         maximum_purchase = remaining * self._manager_policy.maximum_single_purchase_share_of_cash
         existing_minimum_purchase = {
             record.moex.facts.isin: _round_up(
@@ -810,7 +1210,7 @@ class PortfolioManager:
             )
             capacity = _issuer_add_capacity(
                 current_value=current_issuer_value,
-                sleeve_value=bonds.bond_value_rub,
+                sleeve_value=projected_bond_value,
                 maximum_share=risk_adjusted_share_limit,
             )
             stress_capacity = (
@@ -842,6 +1242,7 @@ class PortfolioManager:
                 index = updated_new.index(new)
                 updated_new[index] = replace(new, recommended_add_rub=amount)
             issuer_values[candidate.emitter_id] = current_issuer_value + amount
+            projected_bond_value += amount
             projected_stress_loss += amount * candidate.stress_loss_fraction
             remaining -= amount
             allocated_count += 1
@@ -973,6 +1374,17 @@ def render_manager_report_text(report: PortfolioManagerReport) -> str:
         if decision.recommended_reduce_rub > 0:
             lines.append(f"  сократить ориентировочно {decision.recommended_reduce_rub:,.0f} ₽")
         lines.append(f"  основание: {'; '.join(decision.reasons)}")
+        context = decision.contextual_review
+        if context and context["mode"] != "NORMAL":
+            for days, window in context["windows"].items():
+                lines.append(
+                    f"  {days} дн., {window['from']}–{window['to']}: "
+                    f"чистая цена {window['clean_price_change_percent']}%; "
+                    f"корпоративный рынок {window.get('RUCBCPNS_change_percent', 'н/д')}%; "
+                    "остаточное отставание "
+                    f"{window.get('conservative_market_residual_pp', 'н/д')} п.п."
+                )
+            lines.append(f"  требуется проверить: {'; '.join(context['limitations'])}")
     lines.extend(["", "Новые выпуски рынка:"])
     if not report.new_bond_candidates:
         lines.append("- кандидатов, прошедших все фильтры, нет")
@@ -1077,6 +1489,7 @@ def _new_candidate_decisions(
             moex_security_url=candidate.moex_security_url,
             moex_market_url=candidate.moex_market_url,
             list_level=candidate.list_level,
+            observation=candidate.observation,
         )
         for candidate in universe.candidates
     ]
@@ -1186,6 +1599,37 @@ def _planned_sale_proceeds(decisions: list[BondManagerDecision]) -> Decimal:
     )
 
 
+def is_local_attention(decision, assessment):
+    """Local price attention or instrument-specific thresholds, never a credit event."""
+    protection = assessment.get("protective_level") or {}
+    return (
+        assessment.get("mode") == "ISSUER_REVIEW"
+        and protection.get("level") == 1
+        and (
+            protection.get("action") == "ATTENTION"
+            or (
+                protection.get("action") == "INDIVIDUAL_POLICY_REVIEW"
+                and assessment.get("individual_policy_only") is True
+            )
+        )
+        and bool(protection.get("base"))
+        and not protection["base"].get("hard_breached")
+        and not protection.get("limitations")
+        and not assessment.get("existing_critical_review")
+        and not assessment.get("rating_signals")
+        and not assessment.get("facts")
+        and not assessment.get("position_plan")
+        and not assessment.get("persistent_decline")
+        and not assessment.get("face_value_changed")
+        and bool(assessment.get("windows"))
+        and all("conservative_market_residual_pp" in w for w in assessment["windows"].values())
+        and not decision.credit_warning
+        and decision.broad_rating_band not in (None, RatingBand.UNRATED)
+        and decision.emitter_id > 0
+        and not decision.recommended_reduce_rub
+    )
+
+
 def _primary_action(
     decisions: list[BondManagerDecision],
     new_candidates: list[NewBondManagerDecision],
@@ -1238,6 +1682,7 @@ def _decision_as_dict(decision: BondManagerDecision) -> dict[str, Any]:
         "recommended_reduce_rub": _decimal_text(decision.recommended_reduce_rub),
         "recommended_reduce_units": decision.recommended_reduce_units,
         "credit_warning": decision.credit_warning,
+        "contextual_review": decision.contextual_review,
         "reasons": list(decision.reasons),
         "exit_triggers": list(decision.exit_triggers),
     }

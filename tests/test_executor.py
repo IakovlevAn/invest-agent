@@ -7,8 +7,10 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+from invest_agent.approval import ApprovalViolation
 from invest_agent.brokers.bcs import (
     BcsAccessToken,
+    BcsApiError,
     BcsBoard,
     BcsInstrument,
     BcsOrderBook,
@@ -28,6 +30,7 @@ from invest_agent.domain import (
     PortfolioSnapshot,
     ProposalBundle,
     Side,
+    holdings_digest,
 )
 from invest_agent.executor import (
     ExactPackageExecutor,
@@ -238,6 +241,8 @@ def proposal(*orders: OrderIntent, ttl_seconds: int = 600) -> ProposalBundle:
     return ProposalBundle(
         proposal_id="proposal-test",
         portfolio_snapshot_digest="snapshot-test",
+        account_ref=snapshot().account_ref,
+        holdings_digest=holdings_digest(snapshot()),
         created_at=NOW,
         expires_at=NOW + timedelta(seconds=ttl_seconds),
         orders=orders or (order(),),
@@ -326,6 +331,35 @@ class ExactPackageExecutorTests(unittest.TestCase):
         self.assertEqual(trade.create_count, 1)
         self.assertLess(events.index("trade-exchange"), events.index("create"))
 
+    def test_transient_status_error_keeps_resting_order_instead_of_cancelling(self) -> None:
+        package = proposal(order())
+        events: list[str] = []
+        trade = FakeTradeClient(events)
+        original = trade.get_order_status
+        failed_once = False
+
+        def flaky_status(*args, **kwargs):
+            nonlocal failed_once
+            client_order_id = kwargs["client_order_id"]
+            if client_order_id in trade.created and not failed_once:
+                failed_once = True
+                raise BcsApiError("order-status-network", 0)
+            return original(*args, **kwargs)
+
+        trade.get_order_status = flaky_status
+        with tempfile.TemporaryDirectory() as directory:
+            executor, _, _ = self._executor(
+                directory,
+                package,
+                trade_client=trade,
+            )
+            report = executor.execute(package.digest)
+
+        self.assertTrue(failed_once)
+        self.assertEqual(report.state, "COMPLETE")
+        self.assertEqual(report.orders[0]["state"], "FILLED")
+        self.assertEqual(trade.cancelled, [])
+
     def test_absent_approval_blocks_before_trade_authorization(self) -> None:
         package = proposal(order())
         with tempfile.TemporaryDirectory() as directory:
@@ -336,6 +370,84 @@ class ExactPackageExecutorTests(unittest.TestCase):
 
         self.assertEqual(trade.create_count, 0)
         self.assertNotIn("trade-exchange", events)
+
+    def test_revoked_purchase_cannot_load_tokens_or_submit(self):
+        package = proposal(order())
+        with tempfile.TemporaryDirectory() as directory:
+            executor, trade, events = self._executor(directory, package)
+            executor._gate_store.revoke_proposal(package.digest, reason="Owner cancelled")
+            with self.assertRaisesRegex(ApprovalViolation, "revoked"):
+                executor.execute(package.digest)
+        self.assertEqual(trade.create_count, 0)
+        self.assertNotIn("trade-exchange", events)
+        self.assertNotIn("token-set", events)
+
+    def test_slow_status_lookup_cannot_send_after_confirmation_expiry(self):
+        clock = MutableClock()
+        events = []
+        trade = FakeTradeClient(events)
+        original = trade.get_order_status
+
+        def delayed_status(*args, **kwargs):
+            clock.sleep(601)
+            return original(*args, **kwargs)
+
+        trade.get_order_status = delayed_status
+        package = proposal(order())
+        with tempfile.TemporaryDirectory() as directory:
+            executor, _, _ = self._executor(directory, package, clock=clock, trade_client=trade)
+            with self.assertRaises(ExecutionViolation):
+                executor.execute(package.digest)
+            report = executor._execution_store.report(package.digest)
+        self.assertEqual(trade.create_count, 0)
+        self.assertEqual(report.state, "BLOCKED_BEFORE_SUBMISSION")
+        self.assertIn("expired", report.as_dict()["error"])
+
+    def test_owner_selected_catalogue_uncertainty_reaches_broker_only_when_approved(self):
+        for broker_check in (False, True):
+            with (
+                self.subTest(broker_check=broker_check),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                client = FakeReadClient()
+                client.fetch_instruments_by_isins = lambda token, isins: tuple(
+                    replace(instrument(isin), available_for_unqualified=False) for isin in isins
+                )
+                package = proposal(
+                    replace(
+                        order(),
+                        broker_eligibility_check_required=broker_check,
+                    )
+                )
+                executor, trade, events = self._executor(directory, package, read_client=client)
+                if broker_check:
+                    result = executor.execute(package.digest)
+                    self.assertEqual(result.state, "COMPLETE")
+                    self.assertEqual(trade.create_count, 1)
+                else:
+                    with self.assertRaisesRegex(ExecutionViolation, "not available"):
+                        executor.execute(package.digest)
+                    self.assertEqual(trade.create_count, 0)
+                    self.assertNotIn("trade-exchange", events)
+
+    def test_live_receipt_accepts_unchanged_same_day_market_events(self):
+        client = FakeReadClient()
+        fetch_quotes, fetch_book = client.fetch_quotes, client.fetch_order_book
+        client.fetch_quotes = lambda *args: tuple(
+            replace(q, observed_at=NOW - timedelta(minutes=20), received_at=NOW)
+            for q in fetch_quotes(*args)
+        )
+        client.fetch_order_book = lambda *args, **kwargs: replace(
+            fetch_book(*args, **kwargs),
+            observed_at=NOW - timedelta(minutes=20),
+            received_at=NOW,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            package = proposal(order())
+            executor, trade, _ = self._executor(directory, package, read_client=client)
+            result = executor.execute(package.digest)
+            self.assertEqual(result.state, "COMPLETE")
+            self.assertEqual(trade.create_count, 1)
 
     def test_resting_limit_submits_even_when_displayed_depth_is_shallow(self) -> None:
         package = proposal(order())
@@ -352,6 +464,71 @@ class ExactPackageExecutorTests(unittest.TestCase):
         self.assertEqual(trade.create_count, 1)
         self.assertIn("trade-exchange", events)
 
+    def test_stale_quote_or_book_blocks_before_trade_authorization_for_resting_limit(
+        self,
+    ) -> None:
+        for stale_source in ("quote", "book"):
+            for age_seconds in (61, -6):
+                with self.subTest(stale_source=stale_source, age_seconds=age_seconds):
+                    client = FakeReadClient()
+                    stale_at = NOW - timedelta(seconds=age_seconds)
+                    if stale_source == "quote":
+                        quotes = client.fetch_quotes(None, ((ISIN, "TQCB"),))
+                        client.fetch_quotes = lambda *args, quotes=quotes, at=stale_at: tuple(
+                            replace(quote, observed_at=at) for quote in quotes
+                        )
+                    else:
+                        book = client.fetch_order_book(None, ticker=ISIN, class_code="TQCB")
+                        client.fetch_order_book = lambda *args, book=book, at=stale_at, **kw: (
+                            replace(book, observed_at=at)
+                        )
+                    package = proposal(order())
+                    with tempfile.TemporaryDirectory() as directory:
+                        executor, trade, events = self._executor(
+                            directory, package, read_client=client
+                        )
+
+                        with self.assertRaisesRegex(ExecutionViolation, "stale"):
+                            executor.execute(package.digest)
+
+                    self.assertEqual(trade.create_count, 0)
+                    self.assertNotIn("trade-exchange", events)
+
+    def test_fresh_resting_limit_submits_when_book_has_no_depth(self) -> None:
+        client = FakeReadClient()
+        book = client.fetch_order_book(None, ticker=ISIN, class_code="TQCB")
+        client.fetch_order_book = lambda *args, **kwargs: replace(book, bids=(), asks=())
+        package = proposal(order())
+        with tempfile.TemporaryDirectory() as directory:
+            executor, trade, _ = self._executor(directory, package, read_client=client)
+
+            report = executor.execute(package.digest)
+
+        self.assertEqual(report.state, "COMPLETE")
+        self.assertEqual(trade.create_count, 1)
+
+    def test_slow_book_fetch_cannot_hide_newly_stale_market_data(self) -> None:
+        clock = MutableClock()
+        client = FakeReadClient()
+        original = client.fetch_order_book
+
+        def delayed_book(access_token, **kwargs):
+            clock.sleep(61)
+            return original(access_token, **kwargs)
+
+        client.fetch_order_book = delayed_book
+        package = proposal(order())
+        with tempfile.TemporaryDirectory() as directory:
+            executor, trade, events = self._executor(
+                directory, package, read_client=client, clock=clock
+            )
+
+            with self.assertRaisesRegex(ExecutionViolation, "stale"):
+                executor.execute(package.digest)
+
+        self.assertEqual(trade.create_count, 0)
+        self.assertNotIn("trade-exchange", events)
+
     def test_different_trade_token_account_blocks_before_order(self) -> None:
         package = proposal(order())
         other_account = replace(snapshot(), account_ref="bcs:other")
@@ -367,6 +544,73 @@ class ExactPackageExecutorTests(unittest.TestCase):
 
         self.assertEqual(trade.create_count, 0)
         self.assertIn("trade-exchange", events)
+
+    def test_account_risk_inputs_and_legacy_packages_block_before_trade(self):
+        for package, current in (
+            (proposal(), replace(snapshot(), account_ref="bcs:different")),
+            (proposal(), replace(snapshot(), cash_rub=Decimal("48000"))),
+            (replace(proposal(), account_ref=None, holdings_digest=None), snapshot()),
+        ):
+            with tempfile.TemporaryDirectory() as directory:
+                executor, trade, events = self._executor(
+                    directory,
+                    package,
+                    normalizer=FakeNormalizer(current),
+                )
+                with self.assertRaises(ExecutionViolation):
+                    executor.execute(package.digest)
+                self.assertEqual(trade.create_count, 0)
+                self.assertNotIn("trade-exchange", events)
+
+    def test_ambiguous_prior_submission_never_reenters_create(self):
+        package = proposal()
+        with tempfile.TemporaryDirectory() as directory:
+            executor, trade, events = self._executor(directory, package)
+            store = executor._execution_store
+            journal = store.claim(
+                package, executor._gate_store.load_approval(package.digest), now=NOW
+            )
+            journal["state"] = "PREFLIGHT_PASSED"
+            journal["orders"][0]["state"] = "SUBMISSION_INTENT"
+            store.save(journal)
+            with self.assertRaisesRegex(ExecutionViolation, "reconcile"):
+                executor.execute(package.digest)
+            self.assertEqual(executor.reconcile(package.digest).state, "NEEDS_ATTENTION")
+            with self.assertRaisesRegex(ExecutionViolation, "reconcile"):
+                executor.execute(package.digest)
+            self.assertEqual(trade.create_count, 0)
+
+    def test_concurrent_execution_cannot_refresh_or_submit(self):
+        from invest_agent.local_state import state_lock
+
+        package = proposal()
+        with tempfile.TemporaryDirectory() as directory:
+            executor, trade, events = self._executor(directory, package)
+            with (
+                state_lock(executor._execution_store.root / ".executor.lock"),
+                self.assertRaises(TimeoutError),
+            ):
+                executor.execute(package.digest)
+            self.assertEqual(events, [])
+            self.assertEqual(trade.create_count, 0)
+
+    def test_t1_must_cover_fee_buffer(self):
+        package = proposal()
+        normalizer = FakeNormalizer(snapshot())
+        normalizer.cash_by_settlement_term = lambda raw: {"T1": Decimal("5055")}
+        with tempfile.TemporaryDirectory() as directory:
+            executor, trade, _ = self._executor(directory, package, normalizer=normalizer)
+            with self.assertRaisesRegex(ExecutionViolation, "cash"):
+                executor.execute(package.digest)
+            self.assertEqual(trade.create_count, 0)
+
+    def test_comparison_uses_reference_quote_not_owner_limit(self):
+        package = proposal(replace(order(), reference_price=Decimal("98")))
+        with tempfile.TemporaryDirectory() as directory:
+            executor, trade, _ = self._executor(directory, package)
+            with self.assertRaisesRegex(ExecutionViolation, "price drift"):
+                executor.execute(package.digest)
+            self.assertEqual(trade.create_count, 0)
 
     def test_later_submission_failure_requests_cancel_for_earlier_order(self) -> None:
         events: list[str] = []

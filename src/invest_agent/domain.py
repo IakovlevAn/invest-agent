@@ -150,8 +150,12 @@ class OrderIntent:
     order_valid_until: datetime
     tradable: bool = True
     blocked_reason: str | None = None
+    broker_eligibility_check_required: bool = False
+    reference_price: Decimal | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.broker_eligibility_check_required, bool):
+            raise ValueError("broker eligibility check marker must be boolean")
         if (
             not self.instrument_uid.strip()
             or not self.ticker.strip()
@@ -185,7 +189,7 @@ class OrderIntent:
         return self.lots * self.lot_size
 
     def canonical_payload(self) -> dict[str, Any]:
-        return {
+        payload = {
             "instrument_uid": self.instrument_uid,
             "ticker": self.ticker,
             "class_code": self.class_code,
@@ -204,6 +208,12 @@ class OrderIntent:
             "tradable": self.tradable,
             "blocked_reason": self.blocked_reason,
         }
+        # Preserve existing digests for previously approved normal orders.
+        if self.broker_eligibility_check_required:
+            payload["broker_eligibility_check_required"] = True
+        if self.reference_price is not None:
+            payload["reference_price"] = _decimal_text(self.reference_price)
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +226,11 @@ class ProposalBundle:
     rationale: tuple[str, ...]
     projected_annual_return: Decimal
     projected_stress_loss: Decimal
+    account_ref: str | None = None
+    holdings_digest: str | None = None
+    # ISIN, portfolio ticker, issuer, stress haircut, issuer requires review.
+    risk_inputs: tuple[tuple[str, str, int, str, bool], ...] = ()
+    issuer_cap: Decimal | None = None
 
     def __post_init__(self) -> None:
         _require_aware(self.created_at, "created_at")
@@ -239,6 +254,20 @@ class ProposalBundle:
         return {
             "proposal_id": self.proposal_id,
             "portfolio_snapshot_digest": self.portfolio_snapshot_digest,
+            # Keep legacy digests readable for reconciliation only.
+            **(
+                {"account_ref": self.account_ref, "holdings_digest": self.holdings_digest}
+                if self.account_ref is not None
+                else {}
+            ),
+            **(
+                {
+                    "risk_inputs": [list(row) for row in self.risk_inputs],
+                    "issuer_cap": _decimal_text(self.issuer_cap),
+                }
+                if self.issuer_cap is not None
+                else {}
+            ),
             "created_at": self.created_at.isoformat(),
             "expires_at": self.expires_at.isoformat(),
             "orders": [order.canonical_payload() for order in self.orders],
@@ -250,6 +279,23 @@ class ProposalBundle:
     @property
     def digest(self) -> str:
         return _digest(self.canonical_payload())
+
+
+def holdings_digest(snapshot: PortfolioSnapshot, *, reprice: bool = False) -> str:
+    """Bind inventory. Permit new marks only with a fresh portfolio risk check."""
+    excluded = {"market_price", "market_value_rub"} if reprice else set()
+    return _digest(
+        {
+            "account_ref": snapshot.account_ref,
+            "iis": snapshot.is_iis,
+            "cash": _decimal_text(snapshot.cash_rub),
+            "positions": [
+                {k: v for k, v in p.canonical_payload().items() if k not in excluded}
+                for p in sorted(snapshot.positions, key=lambda p: p.instrument_uid)
+                if p.tradable
+            ],
+        }
+    )
 
 
 @dataclass(frozen=True, slots=True)

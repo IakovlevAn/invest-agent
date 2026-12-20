@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from invest_agent.domain import InstrumentType, PortfolioSnapshot, Position
 from invest_agent.market.moex import (
@@ -37,18 +39,145 @@ class EnrichedBondPosition:
 
     @property
     def comparable_effective_yield_percent(self) -> Decimal | None:
-        market = self.moex.market
-        if market is None or _is_floater(self.moex.facts.bond_type):
-            return None
-        return market.effective_yield_percent
+        return market_yield(self.moex)[0]
 
     @property
     def yield_interpretation(self) -> str:
         if _is_floater(self.moex.facts.bond_type):
             return "FLOATER_REQUIRES_RATE_SCENARIO"
+        if _is_explicit_discount(self.moex):
+            return (
+                "DISCOUNT_ACT_365_FROM_OFFER"
+                if _discount_yield_calculation(self.moex) is not None
+                else "DISCOUNT_REQUIRES_CASHFLOW_REVIEW"
+            )
         if self.comparable_effective_yield_percent is None:
             return "MISSING"
         return "MOEX_EFFECTIVE_YIELD"
+
+
+def market_yield(moex: MoexBondSnapshot) -> tuple[Decimal | None, str]:
+    """Same indication for screening and review. Never an IRR at the order limit."""
+    facts, market = moex.facts, moex.market
+    if _is_floater(facts.bond_type):
+        return None, "для флоатера нужен сценарий ставки"
+    if _is_explicit_discount(moex):
+        calculation = _discount_yield_calculation(moex)
+        if calculation is None:
+            return None, "нужна проверка цены и выплат дисконтного выпуска"
+        return calculation[
+            "yield_percent"
+        ], f"к погашению {facts.maturity_date}, ACT/365 по цене предложения"
+    if market is None or market.effective_yield_percent is None:
+        return None, "нет рыночной доходности"
+    if market.yield_date and market.yield_date == facts.maturity_date:
+        basis = f"к погашению {market.yield_date}"
+    elif market.yield_date and market.yield_date == facts.offer_date:
+        basis = f"к оферте {market.yield_date}, проверить право предъявления"
+    else:
+        basis = "дата и основание рыночной доходности не подтверждены"
+    return market.effective_yield_percent, basis
+
+
+def _is_explicit_discount(moex: MoexBondSnapshot) -> bool:
+    return (
+        re.search(r"\bоблигации\s+дисконтные\b", (moex.facts.issue_name or "").casefold())
+        is not None
+    )
+
+
+def _discount_yield_calculation(moex: MoexBondSnapshot) -> dict[str, Any] | None:
+    """Price a plainly identified zero-coupon bullet; unknown coupons are not zero.
+
+    ISS's effective-yield indication can be inconsistent with a discount issue's
+    only repayment. This calculation uses the ask and actual time to maturity,
+    never the reported duration or raw yield. It assumes face redemption at
+    maturity and deliberately declines offers, structured/indexed payoffs and
+    incomplete or previous-day quotes.
+    """
+    facts, market = moex.facts, moex.market
+    if not _is_explicit_discount(moex) or market is None:
+        return None
+    description = (
+        " ".join(value or "" for value in (facts.issue_name, facts.bond_type, facts.bond_subtype))
+        .casefold()
+        .replace("неконвертируем", "")
+    )
+    if any(
+        marker in description
+        for marker in (
+            "структур",
+            "инвестиц",
+            "индексир",
+            "амортиз",
+            "суборд",
+            "плава",
+            "конвертируем",
+            "опцион",
+            "дополнительн",
+            "зависим",
+        )
+    ):
+        return None
+    if any(
+        value is not None
+        for value in (
+            facts.offer_date,
+            facts.next_coupon_date,
+            facts.coupon_percent,
+            facts.coupon_value,
+            facts.coupon_frequency,
+            facts.coupon_benchmark,
+            facts.coupon_benchmark_spread,
+        )
+    ):
+        return None
+    face, price = facts.face_value, market.offer_percent
+    quote_moment = market.system_moment or market.trade_moment
+    if (
+        face is None
+        or not face.is_finite()
+        or face <= 0
+        or price is None
+        or not price.is_finite()
+        or price <= 0
+        or facts.face_currency not in {"RUB", "SUR"}
+        or facts.maturity_date is None
+        or quote_moment is None
+    ):
+        return None
+    observed_date = moex.fetched_at.astimezone(ZoneInfo("Europe/Moscow")).date()
+    if quote_moment.astimezone(ZoneInfo("Europe/Moscow")).date() != observed_date:
+        return None
+    days = (facts.maturity_date - observed_date).days
+    if days <= 1:
+        return None
+    clean_price_rub = face * price / Decimal("100")
+    ratio = face / clean_price_rub
+
+    def annual_yield(day_count: int) -> Decimal:
+        return ((ratio ** (Decimal("365") / day_count) - 1) * 100).quantize(Decimal("0.0001"))
+
+    return {
+        "yield_percent": annual_yield(days),
+        "basis": "ACT/365, single face-value redemption at maturity",
+        "price_source": market.source_url,
+        "price_field": "offer_percent_of_face",
+        "price_percent_of_face": price,
+        "clean_price_rub": clean_price_rub,
+        "redemption_rub": face,
+        "observation_date": observed_date.isoformat(),
+        "quote_observed_at": quote_moment.isoformat(),
+        "maturity_date": facts.maturity_date.isoformat(),
+        "days_to_maturity": days,
+        "yield_if_settlement_one_day_later_percent": annual_yield(days - 1),
+        "limitations": [
+            "Assumes sole face-value repayment at maturity from explicit plain-discount terms; "
+            "full repayment schedule is not part of this snapshot.",
+            "Uses snapshot date, not a verified settlement date; one-day sensitivity is shown.",
+            "Public offer may be delayed; excludes tax, fees and default losses.",
+        ],
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,14 +495,21 @@ def _missing_fields(moex: MoexBondSnapshot, emitter: MoexEmitter | None) -> tupl
     market = moex.market
     if facts.maturity_date is None:
         missing.append("дата погашения")
-    if facts.coupon_percent is None and facts.coupon_benchmark is None:
+    discount_calculation = _discount_yield_calculation(moex)
+    if (
+        facts.coupon_percent is None
+        and facts.coupon_benchmark is None
+        and discount_calculation is None
+    ):
         missing.append("купон")
     if market is None:
         missing.extend(("котировки", "доходность", "дюрация", "ликвидность"))
         return tuple(missing)
     if _is_floater(facts.bond_type):
         missing.append("сопоставимая доходность: флоатер требует сценария ставки")
-    elif market.effective_yield_percent is None:
+    elif _is_explicit_discount(moex) and discount_calculation is None:
+        missing.append("доходность дисконтной облигации: нужна проверка выплат и котировки")
+    elif market.effective_yield_percent is None and discount_calculation is None:
         missing.append("эффективная доходность")
     if market.duration_days is None:
         missing.append("дюрация")
@@ -471,6 +607,14 @@ def _market_as_dict(
                 market.effective_yield_percent
             ),
             "moex_yield_at_wap_raw_percent": _optional_decimal_text(market.yield_at_wap_percent),
+            "calculation": (
+                None
+                if (calculation := _discount_yield_calculation(record.moex)) is None
+                else {
+                    key: _decimal_text(value) if isinstance(value, Decimal) else value
+                    for key, value in calculation.items()
+                }
+            ),
         },
         "yield_date": _date_text(market.yield_date),
         "yield_date_type": market.yield_date_type,
