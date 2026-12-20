@@ -55,6 +55,8 @@ class MoexIssClientTests(unittest.TestCase):
                     "MARKETPRICE2",
                     "NUMTRADES",
                     "VALUE",
+                    "FACEVALUE",
+                    "ACCINT",
                 ],
                 "data": [
                     [
@@ -67,6 +69,8 @@ class MoexIssClientTests(unittest.TestCase):
                         98.3,
                         12,
                         150000,
+                        800,
+                        4.81,
                     ]
                 ],
             },
@@ -87,10 +91,35 @@ class MoexIssClientTests(unittest.TestCase):
 
         self.assertEqual(len(history.points), 1)
         self.assertEqual(history.points[0].close_price, Decimal("98.5"))
+        self.assertEqual(history.points[0].face_value, Decimal("800"))
+        self.assertEqual(history.points[0].accrued_interest_rub, Decimal("4.81"))
+        self.assertEqual(history.points[0].price_source_field, "LEGALCLOSEPRICE")
         parsed = urllib.parse.urlparse(transport.calls[0]["url"])  # type: ignore[arg-type]
         self.assertIn("/markets/bonds/boards/TQCB/", parsed.path)
         query = urllib.parse.parse_qs(parsed.query)
         self.assertIn("LEGALCLOSEPRICE", query["history.columns"][0])
+        self.assertIn("FACEVALUE", query["history.columns"][0])
+        self.assertIn("ACCINT", query["history.columns"][0])
+
+    def test_share_history_accepts_absent_bond_columns_and_keeps_actual_close(self) -> None:
+        payload = {
+            "history": {
+                "columns": ["TRADEDATE", "SECID", "BOARDID", "LEGALCLOSEPRICE", "CLOSE"],
+                "data": [["2026-08-01", "SBER", "TQBR", 0, 280.68]],
+            },
+            "history.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 1, 100]]},
+        }
+        client = MoexIssClient(transport=FakeTransport([response(200, payload)]), now=lambda: NOW)
+        history = client.fetch_price_history(
+            "SBER",
+            board_id="TQBR",
+            market="shares",
+            from_date=NOW.date(),
+        )
+        self.assertEqual(history.points[0].close_price, Decimal("280.68"))
+        self.assertEqual(history.points[0].price_source_field, "CLOSE")
+        self.assertIsNone(history.points[0].face_value)
+        self.assertIsNone(history.points[0].accrued_interest_rub)
 
     def test_reads_compact_bond_universe_and_estimates_lot_cost(self) -> None:
         payload = {

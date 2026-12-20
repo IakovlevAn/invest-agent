@@ -53,7 +53,7 @@ class InvestmentPolicyTests(unittest.TestCase):
         cls.policy = InvestmentPolicy.from_toml(ROOT / "config/investment_policy.toml")
 
     def test_loads_agreed_mandate(self) -> None:
-        self.assertEqual(self.policy.target_annual_return, Decimal("0.2"))
+        self.assertEqual(self.policy.target_annual_return, Decimal("0.18"))
         self.assertEqual(self.policy.maximum_drawdown, Decimal("0.15"))
         self.assertEqual(self.policy.target_bond_share, Decimal("0.9"))
         self.assertFalse(self.policy.target_bond_share_is_hard_limit)

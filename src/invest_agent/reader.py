@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
 from invest_agent.brokers.bcs import BcsAccessToken, BcsReadClient
 from invest_agent.domain import PortfolioSnapshot
+from invest_agent.local_state import state_lock
 from invest_agent.portfolio import BcsPortfolioNormalizer
 from invest_agent.secrets import RefreshTokenStore
 
@@ -47,6 +49,12 @@ class PortfolioReader:
 
     def refresh_session(self) -> PortfolioReadSession:
         """Refresh once and retain the short-lived read token for broker market checks."""
+        path = getattr(self._token_store, "path", None)
+        lock = state_lock(path.with_suffix(".refresh.lock")) if path is not None else nullcontext()
+        with lock:
+            return self._refresh_locked()
+
+    def _refresh_locked(self) -> PortfolioReadSession:
         refresh_token = self._token_store.get()
         token_pair = self._client.exchange_read_only_refresh_token(refresh_token)
         # BCS returns a new refresh token. Persist it before the next API call so

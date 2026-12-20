@@ -34,6 +34,8 @@ class BcsTradeCheck:
     broker_catalog_available: bool
     trading_is_open: bool
     blockers: tuple[str, ...]
+    quote_received_at: str | None = None
+    offer_yield_percent: Decimal | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +53,8 @@ class BcsTradeCheck:
             "instrument_blocked": self.instrument_blocked,
             "available_for_unqualified": self.available_for_unqualified,
             "quote_observed_at": self.quote_observed_at,
+            "quote_received_at": self.quote_received_at,
+            "offer_yield_percent": _optional_decimal_text(self.offer_yield_percent),
             "trading_status": self.trading_status,
             "bid": _optional_decimal_text(self.bid),
             "offer": _optional_decimal_text(self.offer),
@@ -209,6 +213,8 @@ def _build_check(
         instrument_blocked=instrument.is_blocked,
         available_for_unqualified=instrument.available_for_unqualified,
         quote_observed_at=None if quote is None else quote.observed_at.isoformat(),
+        quote_received_at=quote.received_at.isoformat() if quote and quote.received_at else None,
+        offer_yield_percent=quote.offer_yield if quote else None,
         trading_status=None if quote is None else quote.security_trading_status,
         bid=None if quote is None else quote.bid,
         offer=None if quote is None else quote.offer,

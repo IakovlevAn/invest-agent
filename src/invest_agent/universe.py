@@ -27,6 +27,7 @@ from invest_agent.credit import (
 from invest_agent.domain import InstrumentType, PortfolioSnapshot, Position
 from invest_agent.market.moex import (
     MoexApiError,
+    MoexBondSnapshot,
     MoexBondUniverseQuote,
     MoexContractError,
     MoexIssClient,
@@ -130,6 +131,7 @@ class BondUniverseCandidate:
     moex_security_url: str
     moex_market_url: str
     list_level: int = 2
+    observation: MoexBondSnapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +146,7 @@ class BondUniverseReport:
     candidates: tuple[BondUniverseCandidate, ...]
     rejection_counts: tuple[tuple[str, int], ...]
     failures: tuple[str, ...]
+    cash_watch: tuple[dict, ...] = ()
 
 
 class BondCandidateScreener:
@@ -168,6 +171,8 @@ class BondCandidateScreener:
         self,
         snapshot: PortfolioSnapshot,
         current_bonds: BondMarketReport,
+        *,
+        research_if_empty: bool = False,
     ) -> BondUniverseReport:
         if snapshot.account_ref != current_bonds.account_ref:
             raise ValueError("universe input account mismatch")
@@ -185,6 +190,20 @@ class BondCandidateScreener:
             )
         ]
         coarse_eligible_count = len(coarse)
+        watch_only = research_if_empty and not coarse
+        if watch_only:
+            # Run the same market, broker and credit filters. Isolate this list
+            # from allocation, even if a single lot fits below the cash balance.
+            coarse = [
+                q
+                for q in quotes
+                if self._coarse_eligible(
+                    q,
+                    cash_rub=None,
+                    existing_tickers=existing_tickers,
+                    as_of=fetched_at,
+                )
+            ]
         rejection_counts: defaultdict[str, int] = defaultdict(int)
         if self._buy_availability is not None and coarse:
             available_isins = self._buy_availability(
@@ -299,6 +318,13 @@ class BondCandidateScreener:
             ):
                 rejection_counts["incomplete_market_data"] += 1
                 continue
+            if not (
+                self._policy.minimum_yield_percent
+                <= comparable_yield
+                <= self._policy.maximum_yield_percent
+            ):
+                rejection_counts["comparable_yield_out_of_range"] += 1
+                continue
             current_share = current_shares.get(record.moex.facts.emitter_id, Decimal("0"))
             score = _ranking_score(
                 comparable_yield,
@@ -338,6 +364,7 @@ class BondCandidateScreener:
                     moex_security_url=record.moex.facts.source_url,
                     moex_market_url=market.source_url,
                     list_level=record.moex.facts.list_level,
+                    observation=record.moex,
                 )
             )
         candidates.sort(key=lambda item: (-item.ranking_score, item.ticker))
@@ -349,6 +376,30 @@ class BondCandidateScreener:
                 continue
             selected_emitters.add(candidate.emitter_id)
             unique_candidates.append(candidate)
+        selected = unique_candidates[: self._policy.result_limit]
+        watch = []
+        if watch_only:
+            for candidate in selected:
+                minimum_cash = (
+                    candidate.estimated_lot_cost_rub / self._policy.maximum_lot_share_of_cash
+                )
+                watch.append(
+                    {
+                        "isin": candidate.isin,
+                        "name": candidate.name,
+                        "emitter_id": candidate.emitter_id,
+                        "market_yield_percent": str(candidate.effective_yield_percent),
+                        "duration_days": str(candidate.duration_days),
+                        "indicative_lot_rub": str(candidate.estimated_lot_cost_rub),
+                        "screen_cash_threshold_rub": str(minimum_cash),
+                        "additional_cash_to_screen_rub": str(
+                            max(Decimal(0), minimum_cash - snapshot.cash_rub)
+                        ),
+                        "source": candidate.moex_market_url,
+                        "status": "RESEARCH_ONLY_RECHECK_CASH_AND_QUOTE",
+                    }
+                )
+            selected = []
         return BondUniverseReport(
             account_ref=snapshot.account_ref,
             portfolio_as_of=snapshot.as_of,
@@ -357,7 +408,8 @@ class BondCandidateScreener:
             scanned_count=len(quotes),
             coarse_eligible_count=coarse_eligible_count,
             detailed_count=len(records),
-            candidates=tuple(unique_candidates[: self._policy.result_limit]),
+            candidates=tuple(selected),
+            cash_watch=tuple(watch),
             rejection_counts=tuple(sorted(rejection_counts.items())),
             failures=tuple(dict.fromkeys(failures)),
         )
@@ -366,7 +418,7 @@ class BondCandidateScreener:
         self,
         quote: MoexBondUniverseQuote,
         *,
-        cash_rub: Decimal,
+        cash_rub: Decimal | None,
         existing_tickers: set[str],
         as_of: datetime,
     ) -> bool:
@@ -401,8 +453,10 @@ class BondCandidateScreener:
         if turnover is None or turnover < self._policy.minimum_turnover_rub:
             return False
         lot_cost = quote.estimated_lot_cost_rub
-        return not (
-            lot_cost is None or lot_cost > cash_rub * self._policy.maximum_lot_share_of_cash
+        return (
+            lot_cost is not None
+            and lot_cost > 0
+            and (cash_rub is None or lot_cost <= cash_rub * self._policy.maximum_lot_share_of_cash)
         )
 
     def _detail_eligible(self, facts: Any) -> bool:

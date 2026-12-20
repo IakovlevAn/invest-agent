@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from invest_agent.bond_report import BondMarketReport, EnrichedBondPosition
@@ -208,6 +208,106 @@ class CreditPortfolioTests(unittest.TestCase):
             {signal.code for signal in report.passports[0].signals},
         )
 
+    def test_uncertain_current_outlook_blocks_clean_credit_classification(self) -> None:
+        for outlook in ("Неопределённый", "UNW – неопределенный", "Uncertain", "Indeterminate"):
+            with self.subTest(outlook=outlook):
+                report = self.analyze(
+                    FakeRatingsClient(issuer=(action(value="AA.ru", outlook=outlook),)),
+                    enriched_bond(),
+                )
+
+                self.assertIn(
+                    "RATING_WATCH",
+                    {signal.code for signal in report.passports[0].signals},
+                )
+
+    def test_watch_status_does_not_require_the_word_placed(self) -> None:
+        for outlook, rating_action in (
+            ("Под наблюдением", "Рейтинг подтвержден"),
+            ("CreditWatch", "Rating affirmed"),
+            ("Стабильный", "Установлен статус «под наблюдением»"),
+            ("Стабильный", "Сохранён статус «под наблюдением»"),
+            ("STA – стабильный", "EWR – продление статуса «под наблюдением»"),
+            ("Стабильный", "Кредитный рейтинг ruAA- находится под наблюдением"),
+            ("Stable", "Rating remains under review"),
+            ("Stable", "Rating is under observation"),
+        ):
+            with self.subTest(outlook=outlook, rating_action=rating_action):
+                report = self.analyze(
+                    FakeRatingsClient(
+                        issuer=(action(outlook=outlook, rating_action=rating_action),)
+                    ),
+                    enriched_bond(),
+                )
+
+                self.assertIn(
+                    "RATING_WATCH",
+                    {signal.code for signal in report.passports[0].signals},
+                )
+
+    def test_cbr_nwr_status_on_exact_issue_blocks_new_purchases(self) -> None:
+        isin = "RU000A10FZ16"
+        current_issue = action(
+            object_id="deloports-001p-05",
+            isin=isin,
+            value="ruAA-",
+            outlook="NA – не предусмотрен методологией",
+            released=date(2026, 8, 28),
+            rating_action=(
+                "NW – первичное присвоение кредитного рейтинга, "
+                "NWR – присвоение статуса кредитного рейтинга «под наблюдением»"
+            ),
+            agency='АО "Эксперт РА"',
+        )
+        report = CreditPortfolioAnalyzer(
+            FakeRatingsClient(issuer=(action(),), issues={isin: (current_issue,)}),
+            CreditAnalysisPolicy(400),
+            now=lambda: datetime(2026, 9, 5, 18, 0, tzinfo=UTC),
+        ).analyze(market_report(enriched_bond(isin=isin)))
+
+        signals = {signal.code: signal.severity.value for signal in report.passports[0].signals}
+        self.assertEqual(signals["RATING_WATCH"], "WARNING")
+
+    def test_resolved_watch_or_old_uncertain_outlook_is_not_current_risk(self) -> None:
+        for rating_action in (
+            "Снят статус «под наблюдением»",
+            "Рейтинг выведен из статуса «под наблюдением»",
+            "Rating removed from CreditWatch",
+            "Прогноз изменен с неопределенного на стабильный",
+        ):
+            with self.subTest(rating_action=rating_action):
+                report = self.analyze(
+                    FakeRatingsClient(issuer=(action(rating_action=rating_action),)),
+                    enriched_bond(),
+                )
+
+                self.assertNotIn(
+                    "RATING_WATCH",
+                    {signal.code for signal in report.passports[0].signals},
+                )
+
+    def test_old_watch_action_and_unrelated_issue_do_not_taint_current_issuer(self) -> None:
+        report = self.analyze(
+            FakeRatingsClient(
+                issuer=(
+                    action(outlook="Неопределенный", released=date(2026, 4, 1)),
+                    action(outlook="Стабильный", released=date(2026, 5, 1)),
+                    action(
+                        object_id="old-issue",
+                        isin="RU000A654321",
+                        outlook="Под наблюдением",
+                    ),
+                )
+            ),
+            enriched_bond(),
+        )
+
+        self.assertEqual(len(report.passports[0].ratings), 1)
+        self.assertNotIn(
+            "RATING_WATCH",
+            {signal.code for signal in report.passports[0].signals},
+        )
+
     def test_reports_latest_downgrade_separately(self) -> None:
         downgraded = action(
             outlook="STA – стабильный",
@@ -219,6 +319,54 @@ class CreditPortfolioTests(unittest.TestCase):
             "RATING_DOWNGRADE",
             {signal.code for signal in report.passports[0].signals},
         )
+
+    def test_prospective_downgrade_is_only_a_watch(self) -> None:
+        for wording in (
+            "Рейтинг на пересмотре с возможным понижением",
+            "Установлен статус под наблюдением с возможностью понижения",
+            "Прогноз понижен до негативного",
+            "Rating under review for a possible downgrade",
+            "Outlook downgraded",
+        ):
+            with self.subTest(wording=wording):
+                client = FakeRatingsClient(issuer=(action(rating_action=wording),))
+                passport = self.analyze(client, enriched_bond()).passports[0]
+                self.assertEqual([s.code for s in passport.signals], ["RATING_WATCH"])
+
+    def test_withdrawal_freshness_is_independent_of_other_agencies(self) -> None:
+        stable = action(agency="B", released=NOW.date())
+        for age in (1, 30, 31, 170):
+            withdrawal = action(
+                agency="A",
+                rating_action="Рейтинг отозван",
+                released=NOW.date() - timedelta(days=age),
+            )
+            for actions in ((withdrawal, stable), (stable, withdrawal)):
+                with self.subTest(age=age, first=actions[0].agency):
+                    client = FakeRatingsClient(issuer=actions)
+                    passport = self.analyze(client, enriched_bond()).passports[0]
+                    self.assertEqual([r.action for r in passport.current_ratings], [stable])
+                    self.assertEqual(passport.ratings[-1].status, "WITHDRAWN")
+                    codes = {s.code: s.severity.value for s in passport.signals}
+                    if age <= 30:
+                        self.assertEqual(codes, {"RATING_WITHDRAWN": "WARNING"})
+                    else:
+                        self.assertEqual(codes, {})
+
+    def test_only_same_agency_and_object_supersede_a_recent_issuer_action(self) -> None:
+        adverse = action(released=NOW.date() - timedelta(days=1), rating_action="Рейтинг отозван")
+        for replacement, keep in (
+            (action(released=NOW.date()), False),
+            (action(released=NOW.date(), object_id="other"), True),
+            (action(released=NOW.date(), agency="Other"), True),
+            (action(released=NOW.date() + timedelta(days=1)), True),
+        ):
+            with self.subTest(replacement=replacement):
+                report = self.analyze(
+                    FakeRatingsClient(issuer=(adverse, replacement)), enriched_bond()
+                )
+                codes = {s.code for s in report.passports[0].signals}
+                self.assertEqual("RATING_WITHDRAWN" in codes, keep)
 
     def test_applies_withdrawal_only_to_exact_current_issue(self) -> None:
         isin = "RU000A123456"

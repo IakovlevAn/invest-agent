@@ -15,6 +15,7 @@ from invest_agent.market.moex import (
     MoexContractError,
     MoexIssClient,
     MoexPriceHistory,
+    MoexPricePoint,
 )
 
 
@@ -35,6 +36,31 @@ class PriceWindowChange:
 
 
 @dataclass(frozen=True, slots=True)
+class AssetHistoricalValue:
+    """A source price valued at today's quantity, never a past account snapshot."""
+
+    point: MoexPricePoint
+    fixed_quantity_clean_value_rub: Decimal | None
+    fixed_quantity_dirty_value_rub: Decimal | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "trade_date": self.point.trade_date.isoformat(),
+            "close_price": _decimal_text(self.point.close_price),
+            "price_source_field": self.point.price_source_field,
+            "face_value": _optional_decimal_text(self.point.face_value),
+            "accrued_interest_rub": _optional_decimal_text(self.point.accrued_interest_rub),
+            "trades": self.point.trades,
+            "fixed_quantity_clean_value_rub": _optional_decimal_text(
+                self.fixed_quantity_clean_value_rub
+            ),
+            "fixed_quantity_dirty_value_rub": _optional_decimal_text(
+                self.fixed_quantity_dirty_value_rub
+            ),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class AssetPriceDynamics:
     ticker: str
     name: str
@@ -48,21 +74,40 @@ class AssetPriceDynamics:
     signal: str
     source_url: str | None
     limitation: str | None
+    history: tuple[AssetHistoricalValue, ...] = ()
+    history_fetched_at: str | None = None
+    tradable: bool = True
+
+    @property
+    def managed(self) -> bool:
+        return self.tradable and self.instrument_type is not InstrumentType.FOREIGN_STOCK
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "ticker": self.ticker,
             "name": self.name,
             "instrument_type": self.instrument_type.value,
+            "tradable": self.tradable,
             "board": self.board,
             "quantity": _decimal_text(self.quantity),
             "market_value_rub": _decimal_text(self.market_value_rub),
             "current_price": _decimal_text(self.current_price),
             "current_price_unit": self.current_price_unit,
-            "changes": {f"{change.days}d": change.as_dict() for change in self.changes},
-            "signal": self.signal,
+            # Retain underlying broker and market observations for reconciliation.
+            "changes": (
+                {f"{change.days}d": change.as_dict() for change in self.changes}
+                if self.managed
+                else {}
+            ),
+            "signal": self.signal if self.managed else "UNAVAILABLE",
             "source_url": self.source_url,
             "limitation": self.limitation,
+            "history": [point.as_dict() for point in self.history],
+            "history_basis": "CURRENT_QUANTITY_RECONSTRUCTION",
+            "history_fetched_at": self.history_fetched_at,
+            "history_start_date": (
+                self.history[0].point.trade_date.isoformat() if self.history else None
+            ),
         }
 
 
@@ -74,7 +119,11 @@ class PortfolioAssetDynamicsReport:
     failures: tuple[str, ...]
 
     def as_dict(self) -> dict[str, Any]:
-        alerts = [asset for asset in self.assets if asset.signal in {"WATCH", "REVIEW", "SEVERE"}]
+        alerts = [
+            asset
+            for asset in self.assets
+            if asset.managed and asset.signal in {"WATCH", "REVIEW", "SEVERE"}
+        ]
         return {
             "portfolio_as_of": self.portfolio_as_of,
             "fetched_at": self.fetched_at,
@@ -83,6 +132,13 @@ class PortfolioAssetDynamicsReport:
                 "Stocks and funds use RUB market price; bonds use clean price as "
                 "percent of face value. Changes exclude coupons, accrued interest, "
                 "taxes and broker fees."
+            ),
+            "history_definition": (
+                "Actual daily MOEX observations over 90 calendar days, valued at current "
+                "security quantities, not historical account holdings or investment returns. "
+                "Bond clean values use each row's historical face value; dirty values add "
+                "that row's accrued interest only when available. Missing source fields "
+                "remain null; payments, cash, trades, taxes and fees are not reconstructed."
             ),
             "assets": [asset.as_dict() for asset in self.assets],
             "alerts": [asset.as_dict() for asset in alerts],
@@ -141,6 +197,7 @@ class PortfolioAssetDynamicsAnalyzer:
                         ticker=position.ticker,
                         name=position.display_name or position.ticker,
                         instrument_type=position.instrument_type,
+                        tradable=position.tradable,
                         board=board,
                         quantity=position.quantity,
                         market_value_rub=position.market_value_rub,
@@ -152,6 +209,14 @@ class PortfolioAssetDynamicsAnalyzer:
                         limitation=(
                             None if changes else "MOEX returned no comparable historical close"
                         ),
+                        history=tuple(
+                            _historical_value(position, point)
+                            for point in sorted(history.points, key=lambda item: item.trade_date)
+                            if observed_date - timedelta(days=90)
+                            <= point.trade_date
+                            <= observed_date
+                        ),
+                        history_fetched_at=history.fetched_at.isoformat(),
                     )
                 )
             except (MoexApiError, MoexContractError, ValueError) as error:
@@ -194,6 +259,19 @@ def _prepare_asset(
             "RUB",
         )
     return None
+
+
+def _historical_value(position: Position, point: MoexPricePoint) -> AssetHistoricalValue:
+    clean_value = None
+    dirty_value = None
+    if position.instrument_type is InstrumentType.BOND:
+        if point.face_value is not None and point.face_value > 0:
+            clean_value = position.quantity * point.close_price * point.face_value / Decimal("100")
+            if point.accrued_interest_rub is not None:
+                dirty_value = clean_value + position.quantity * point.accrued_interest_rub
+    elif position.instrument_type in {InstrumentType.STOCK, InstrumentType.FUND}:
+        clean_value = position.quantity * point.close_price
+    return AssetHistoricalValue(point, clean_value, dirty_value)
 
 
 def _window_change(
@@ -242,6 +320,7 @@ def _unavailable_asset(position: Position, limitation: str) -> AssetPriceDynamic
         ticker=position.ticker,
         name=position.display_name or position.ticker,
         instrument_type=position.instrument_type,
+        tradable=position.tradable,
         board=position.class_code,
         quantity=position.quantity,
         market_value_rub=position.market_value_rub,
@@ -256,3 +335,7 @@ def _unavailable_asset(position: Position, limitation: str) -> AssetPriceDynamic
 
 def _decimal_text(value: Decimal) -> str:
     return format(value, "f")
+
+
+def _optional_decimal_text(value: Decimal | None) -> str | None:
+    return None if value is None else _decimal_text(value)

@@ -266,7 +266,10 @@ class BcsTradeClient:
         not_found_is_order: bool = False,
     ) -> HttpResponse:
         response: HttpResponse | None = None
-        for attempt in range(self._max_attempts):
+        # A lost creation acknowledgement is ambiguous. Only status reconciliation
+        # can resolve it. Never replay a POST in the HTTP retry loop.
+        attempts = 1 if operation == "create-order" else self._max_attempts
+        for attempt in range(attempts):
             try:
                 response = self._transport.request(
                     method=method,
@@ -275,13 +278,13 @@ class BcsTradeClient:
                     body=body,
                 )
             except OSError as error:
-                if attempt + 1 >= self._max_attempts:
+                if attempt + 1 >= attempts:
                     raise BcsApiError(operation, None) from error
                 self._sleep(0.25 * (2**attempt))
                 continue
             if response.status != 429 and not 500 <= response.status < 600:
                 break
-            if attempt + 1 < self._max_attempts:
+            if attempt + 1 < attempts:
                 self._sleep(0.25 * (2**attempt))
         assert response is not None
         if not 200 <= response.status < 300:

@@ -18,7 +18,10 @@ Russian portfolio report or recommendation in the conversation.
 1. Locate the repository root with `git rev-parse --show-toplevel`.
 2. Read `docs/INVESTMENT_MANDATE.md` and `config/investment_policy.toml` when the
    task could change allocation or lead to a transaction.
-3. For an investment decision, run `uv run invest-agent recommend --format json`.
+3. For choosing investments or allocation advice, run `uv run invest-agent recommend --format json`.
+   For an owner-selected exact purchase, use the focused `proposal --orders-file`
+   workflow below; it refreshes actual holdings and the selected issues without
+   repeating the market-wide recommendation scan.
    This single hot-path command refreshes the BCS portfolio, deterministic audit,
    MOEX bond facts, the tradable bond universe and Bank of Russia rating evidence,
    verifies actionable issues in the BCS catalogue and quotes, adds official
@@ -58,6 +61,13 @@ Russian portfolio report or recommendation in the conversation.
 
 ## Separate facts, models and judgment
 
+Owner-facing analytics default to the managed portfolio (available assets and
+cash). Exclude blocked assets from headline
+value, returns, drawdowns, allocation shares, attribution and charts. Preserve
+full broker data internally; discuss blocked holdings only when explicitly asked.
+Use managed_value_rub and matching external flows, including when comparing
+historical periods. Changing the reporting scope is not investment profit.
+
 - Portfolio quantities and values come from the local BCS reader.
 - Current prices, rates, ratings, disclosures, taxes and corporate events must be
   refreshed from primary sources and carry an observation time.
@@ -65,7 +75,8 @@ Russian portfolio report or recommendation in the conversation.
   assumptions and uncertainty instead of presenting them as facts.
 - Recommendations are judgment. Explain which facts and model results drive them.
 
-The 20% annual return is a current target, not a promise. If it is incompatible
+The 18% annual total return is the owner's target, before taxes
+and fees and assuming reinvestment; it is not a coupon target or a promise. If it is incompatible
 with the 10–15% drawdown budget, say that directly and prefer the risk mandate.
 
 ## Recommendation workflow
@@ -95,62 +106,91 @@ For “what should I buy/sell?”, “where should I invest 50,000 ₽?” or si
 Avoid numeric people-like confidence scores. Use qualitative confidence backed by
 data quality and scenario sensitivity.
 
+Policy: actively search for mispriced risk. Always weigh
+upside alongside downside at the current dirty price, including coupons,
+principal and plausible future exit prices. Compare hold/add/reduce/replace;
+do not reject a bond solely for weak issuer metrics, a low rating or a price fall.
+Show what the price appears to assume, the counter-thesis and catalysts, thesis
+invalidation, liquidity and stressed recovery/payment-delay outcomes. If scenario
+probabilities cannot be supported, use explicit ranges and break-even conditions,
+not invented default probabilities or an asserted expected return. Preserve the
+drawdown and concentration budgets. The deterministic rating-haircut score is a
+screening input, not proof that price-dependent downside or mispricing was assessed.
+
 ## Trade boundary
 
 The executor can send only an already persisted and exactly confirmed BCS limit
-order list. Recommendation, audit, proposal and confirmation commands cannot
-send broker orders. Never claim submission or execution without a BCS status.
+order list. Never claim submission or execution without a BCS status.
+Recommendation, proposal and confirmation processes use no trading token; only
+the isolated executor or reconciliation process loads it.
 
-An analysis or recommendation does not authorize a trade. If the user asks to
-prepare a specific recommended action, Codex may run the internal `proposal`
-command with one or more exact manager actions in one immutable proposal. It must
-show the user all of: ISIN, ticker, BCS board, side, lots,
-security units, limit price, price step, estimated RUB cash including accrued
-interest, quote observation time, client-side order validity, proposal expiry
-and the full 64-character SHA-256 digest.
+Distinguish two requests:
 
-Confirmation is a separate Codex turn. The user does not type or copy the digest:
-Codex binds their semantic confirmation to the single active proposal internally.
-Accept only wording that explicitly authorizes the displayed trades, such as
-“подтверждаю выставление всех предложенных заявок”, “покупаем предложенные
-активы” or “продаём предложенные позиции”. A bare “давай”, “ок”, “готово”, a
-question, conditional language, or approval of the analysis is not confirmation.
-If wording is ambiguous, ask one short confirmation question and do not run any
-trading command.
+- If the owner asks what to buy, build the recommendation and exact proposal,
+  show the securities, quantities, limits and cash cost, and get explicit approval.
+- If the owner provides exact ISINs, quantities and price ceilings and explicitly
+  instructs or confirms their purchase, that authorization is already sufficient.
+  Prepare and execute that exact list without another confirmation question.
+  Accept clear authorization embedded in a message that also asks to fix code.
+  A bare “давай”, “ок”, “готово”, a question or approval of analysis is insufficient.
 
-After an unambiguous semantic confirmation, run internal `confirm --digest
-<active digest> --user-confirmation <user message>`, then
-`execute --digest <same digest>`. Never pass arbitrary instrument, side, quantity
-or price arguments to the executor. The deterministic gate rejects a digest that
-is not the single active proposal and rejects negative, conditional, question-like
-or side-mismatched wording.
-The one-time confirmation receipt has state
-`APPROVED_AWAITING_ISOLATED_EXECUTOR` until execution begins.
+The user does not type or copy the digest. Keep the full digest, source times,
+board, lot size, price step and validity in the private artifact. In conversation
+show the trade terms and outcome, without making the owner manage technical IDs.
 
-Before the first order, the executor refreshes the portfolio with the read-only
-token and rechecks cash or unlocked units, BCS catalogue eligibility, the open
-session, fresh quote and sufficient displayed order-book quantity at the exact
-approved limit. It then loads the separate trading token, persists BCS token
-rotation before the first order request, and uses deterministic client UUIDs so
-a retry checks broker status instead of duplicating an order.
+For an owner-selected purchase, create one private mode-600 request file:
+`{"request_id":"<UUID>","expires_at":"<timezone-aware deadline>","buys":[{"isin":"<ISIN>","units":5,"limit_price":"99.00"}]}`.
+The price is a percentage of face value. Set a finite deadline for this purchase.
+If BCS reports the session closed, the command persists WAITING_FOR_SESSION before
+any issuer research. This state is passive: never report it as a submitted order.
+Do not schedule future trading unless the user explicitly asks for that scheduling.
+The request deadline cannot be extended by a retry. If the owner cancels or says
+they will buy manually, run `cancel-request --orders-file <path> --reason <reason>`
+to revoke this request and any bound approval. Preserve its history for reconciliation.
+Reuse that same file and request_id for
+all retries of this instruction. Run `proposal --orders-file <path> --format json`.
+This path refreshes BCS holdings, issuer and credit evidence for the selected
+issues, checks issuer/stress limits and cash, and preserves exact units and limits.
+Do not substitute a market-wide allocation or silently resize the requested buy.
 
-Monitor the executor to a broker-confirmed terminal state. If the client-side
-deadline is reached, it sends cancellation for the remainder. If the process was
-interrupted after submission, use `reconcile --digest <same digest>`; reconcile
-may read status and cancel an overdue submitted order, but can never create one.
-Report partial fills honestly: a BCS basket is not atomic and cancellation cannot
-undo an already executed quantity.
+If this request already has a saved proposal, inspect approval/execution state.
+The tool can refresh an expired technical proposal under the same request_id only
+when there was no possible broker submission and the owner request is still valid.
+It revokes the old digest first; bind the existing explicit authorization to the
+new exact digest after checking that the economic terms are unchanged.
+After any possible submission use `execution-status` and `reconcile --digest`;
+never create a second request_id to retry the same purchase. A terminal partial
+purchase is reported as partial; an additional purchase requires new authorization.
 
-Any change to instrument, board, side, lots, limit price, quote time or validity
-requires a new proposal, digest and confirmation. Build exact order lists only
-while BCS reports trading open and the quote/order book are fresh. Use only limit
-orders; do not expose withdrawal, transfer, margin or derivative actions. The
-client-side validity is not a native BCS time-in-force field; the executor must
-remain running or be reconciled to cancel the remaining order by that deadline.
+When authorization is explicit, persist the original user message privately and
+run `confirm --digest <single active proposal digest> --confirmation-file <path>`
+(or `--user-confirmation`), then `execute --digest <same digest>`.
+The receipt is `APPROVED_AWAITING_ISOLATED_EXECUTOR` until execution starts.
+Only the immutable approved list reaches the executor. A changed ISIN, side,
+quantity or price ceiling needs new authorization. Refreshing technical evidence
+for the same authorized terms does not require the user to repeat approval.
 
-The trade-token validation command is not a trade confirmation and must never
-trigger `confirm` or `execute`. “Готово”, bare “давай”, or successful token setup
-does not authorize an order.
+Before submission, ensure the quote/order book are fresh as HTTP observations and
+BCS reports the session open. Its `dateTime` is the last market update: an unchanged
+same-day book can be current. Preserve source time separately from receipt time;
+reject old receipt times, future events, previous-day data and closed sessions.
+A limit order may rest when there is insufficient immediate volume. Never raise
+the approved price or reduce quantity just to fit the currently displayed depth.
+
+`availableForUnqualified=false` is a general catalogue flag, not a personalized
+account rejection. For an explicitly selected issue with `isQualifiedOnly=false`
+and `isBlocked=false`, the request builder records this uncertainty in the exact
+package and lets BCS enforce account/test permissions during submission. Do not
+claim the broker refused before an actual broker response; do not bypass an actual
+refusal. Keep the qualified-only and blocked-instrument prohibitions.
+
+Monitor to broker-confirmed terminal status and read the portfolio back. At the
+client deadline, cancel the remainder and verify its status. After interruption,
+`reconcile` may read/cancel only, never create. Report partial fills honestly.
+BCS baskets are not atomic; cancellation cannot undo fills.
+
+The trade-token validation command never authorizes an order. Never handle margin,
+derivatives, withdrawals, transfers or purchases of blocked foreign securities.
 
 ## Read-only questions
 

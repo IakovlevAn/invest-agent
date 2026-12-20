@@ -9,7 +9,7 @@ interface = "CODEX"
 base_currency = "RUB"
 horizon_min_years = 5
 horizon_max_years = 10
-current_target_annual_return = 0.20
+current_target_annual_return = 0.18
 target_is_guarantee = false
 primary_benchmark = "Russian bank deposit rate indicator; exact series to be fixed in data phase"
 secondary_benchmark = "Relevant Russian bond total-return index; exact index to be fixed in data phase"
@@ -21,6 +21,7 @@ target_bond_share_is_hard_limit = false
 allow_ofz = true
 cash_reserve_min_share = 0.00
 cash_reserve_is_dynamic = true
+# Example input. Supply a personal schedule locally.
 regular_contribution_rub = 50000
 regular_contribution_is_guaranteed = false
 blocked_foreign_positions_are_hold_only = true
@@ -107,7 +108,7 @@ key_rate_change_percent = 1.0
 board_id = "TQCB"
 pre_credit_limit = 60
 result_limit = 8
-# Individual bonds may be defensive: the 20% objective applies to the portfolio,
+# Individual bonds may be defensive: the 18% objective applies to the portfolio,
 # not to every position separately.
 minimum_yield_percent = 16.0
 maximum_yield_percent = 35.0
@@ -136,3 +137,28 @@ allow_derivatives = false
 allow_foreign_purchases = false
 allow_withdrawals = false
 allow_asset_transfers = false
+
+# Thresholds trigger investigation, never an automatic fixed-fraction sale.
+[risk_review]
+review_7d = -2.0
+review_30d = -5.0
+dislocation_7d = -5.0
+dislocation_30d = -8.0
+# Further-loss scenarios, not default probabilities. Existing issuer stress budget
+# sizes the remaining position. Poor liquidity requires explicit execution review.
+dislocation_stress = 0.35
+deterioration_stress = 0.50
+max_history_age_days = 5
+max_spread_percent = 2.0
+min_daily_trades = 5
+max_sale_share_daily_turnover = 0.10
+
+# Windows are trading sessions, not days.
+[protection]
+attention_session = -2.0
+attention_five_sessions = -4.0
+protection_session = -5.0
+protection_five_sessions = -7.0
+exit_from_base = -10.0
+max_quote_age_seconds = 60
+max_history_age_days = 5

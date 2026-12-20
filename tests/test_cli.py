@@ -2,21 +2,102 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from invest_agent.cli import (
     PROJECT_ROOT,
     _configured_path_from_local_env,
+    _fresh_buy_quote,
     _parse_exact_actions,
     _public_order_list_payload,
+    _public_signal_report,
+    _selected_manager_actions,
     _token_file_from_local_env,
     build_parser,
+    main,
 )
 from invest_agent.domain import Side
 from invest_agent.secrets import SecretStoreError
+from invest_agent.trade_proposal import TradeProposalError
 
 
 class LocalEnvTests(unittest.TestCase):
+    def test_daily_recommendation_includes_channels_without_blocking_broker_facts(self):
+        with patch(
+            "invest_agent.channel_watch.poll_channels",
+            return_value={"checks": [], "new_signals": []},
+        ) as poll:
+            self.assertEqual(_public_signal_report(object())["new_signals"], [])
+            poll.assert_called_once()
+        with patch("invest_agent.channel_watch.poll_channels", side_effect=ValueError("bad state")):
+            self.assertEqual(_public_signal_report(object())["checks"][0]["status"], "UNAVAILABLE")
+
+    def test_each_public_order_includes_annual_yield_directly(self):
+        result = _public_order_list_payload(
+            {
+                "orders": [{"instrument_uid": "BCS:TQCB:TEST", "side": "BUY"}],
+                "buy_bond_details": [{"isin": "TEST", "effective_yield_percent": "18.28"}],
+            }
+        )
+        self.assertEqual(result["orders"][0]["expected_yield_percent"], "18.28")
+        missing = _public_order_list_payload({"orders": [{"instrument_uid": "BCS:TQCB:MISSING"}]})
+        self.assertIsNone(missing["orders"][0]["expected_yield_percent"])
+        self.assertEqual(missing["orders"][0]["expected_yield_basis"], "unavailable")
+
+    def test_proposal_shortlist_excludes_stale_closed_and_future_quotes(self):
+        now = datetime(2026, 9, 5, 14, tzinfo=UTC)
+        check = SimpleNamespace(trading_is_open=True, quote_observed_at=now.isoformat())
+        self.assertTrue(_fresh_buy_quote(check, now, 60))
+        for offset in (-61, 6):
+            check.quote_observed_at = (now + timedelta(seconds=offset)).isoformat()
+            self.assertFalse(_fresh_buy_quote(check, now, 60))
+        check.quote_observed_at = now.isoformat()
+        check.trading_is_open = False
+        self.assertFalse(_fresh_buy_quote(check, now, 60))
+
+    def test_recommended_buys_selects_only_funded_purchases(self):
+        args = build_parser().parse_args(["proposal", "--recommended-buys", "--current-cash-only"])
+        report = SimpleNamespace(
+            data_failures=(),
+            decisions=(
+                SimpleNamespace(isin="EXISTING", recommended_add_rub=10),
+                SimpleNamespace(isin="SELL", recommended_add_rub=0),
+            ),
+            new_bond_candidates=(SimpleNamespace(isin="NEW", recommended_add_rub=20),),
+        )
+        self.assertEqual(
+            _selected_manager_actions(args, report), (("EXISTING", Side.BUY), ("NEW", Side.BUY))
+        )
+        args.current_cash_only = False
+        with self.assertRaises(TradeProposalError):
+            _selected_manager_actions(args, report)
+        args.current_cash_only = True
+        args.action = ["SELL:SELL"]
+        with self.assertRaises(TradeProposalError):
+            _selected_manager_actions(args, report)
+        args.action = []
+        report.data_failures = ("missing source",)
+        with self.assertRaises(TradeProposalError):
+            _selected_manager_actions(args, report)
+
+    def test_history_report_routes_without_reading_broker_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "recommendation.json"
+            source.write_text("{}", encoding="utf-8")
+            with (
+                patch(
+                    "invest_agent.history.record_recommendation", return_value={"status": "success"}
+                ) as record,
+                patch("invest_agent.cli._token_file_from_local_env") as token,
+                patch("builtins.print"),
+            ):
+                self.assertEqual(main(["history-report", "--input", str(source)]), 0)
+            record.assert_called_once()
+            token.assert_not_called()
+
     def test_public_order_list_hides_internal_confirmation_metadata(self) -> None:
         public = _public_order_list_payload(
             {

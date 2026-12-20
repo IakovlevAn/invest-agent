@@ -89,6 +89,10 @@ HISTORY_COLUMNS = (
     "MARKETPRICE2",
     "NUMTRADES",
     "VALUE",
+    "FACEVALUE",
+    "ACCINT",
+    "DURATION",
+    "YIELD",
 )
 
 
@@ -289,6 +293,11 @@ class MoexPricePoint:
     close_price: Decimal
     trades: int | None
     turnover_rub: Decimal | None
+    face_value: Decimal | None = None
+    accrued_interest_rub: Decimal | None = None
+    price_source_field: str | None = None
+    duration_days: Decimal | None = None
+    yield_percent: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,8 +455,8 @@ class MoexIssClient:
         normalized_market = market.strip().lower()
         if not normalized_secid or not normalized_board:
             raise ValueError("secid and board_id are required")
-        if normalized_market not in {"bonds", "shares"}:
-            raise ValueError("market must be bonds or shares")
+        if normalized_market not in {"bonds", "shares", "index"}:
+            raise ValueError("market must be bonds, shares or index")
         source_url = self._history_url(
             normalized_secid,
             board=normalized_board,
@@ -764,13 +773,14 @@ def _history_point(
     returned_board = _optional_text(row.get("BOARDID"))
     if returned_board is not None and returned_board.upper() != board:
         raise MoexContractError(f"MOEX history BOARDID mismatch for {secid}")
-    close_price = _first_decimal(
-        row.get("LEGALCLOSEPRICE"),
-        row.get("CLOSE"),
-        row.get("WAPRICE"),
-        row.get("MARKETPRICE2"),
-    )
-    if close_price is None or close_price <= 0:
+    close_price = None
+    price_source_field = None
+    for field in ("LEGALCLOSEPRICE", "CLOSE", "WAPRICE", "MARKETPRICE2"):
+        candidate = _decimal(row.get(field))
+        if candidate is not None and candidate > 0:
+            close_price, price_source_field = candidate, field
+            break
+    if close_price is None:
         return None
     trade_date = _date(row.get("TRADEDATE"))
     if trade_date is None:
@@ -780,6 +790,11 @@ def _history_point(
         close_price=close_price,
         trades=_integer(row.get("NUMTRADES")),
         turnover_rub=_decimal(row.get("VALUE")),
+        face_value=_decimal(row.get("FACEVALUE")),
+        accrued_interest_rub=_decimal(row.get("ACCINT")),
+        price_source_field=price_source_field,
+        duration_days=_decimal(row.get("DURATION")),
+        yield_percent=_decimal(row.get("YIELD")),
     )
 
 

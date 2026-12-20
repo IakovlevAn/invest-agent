@@ -24,10 +24,12 @@ def validate_approval(
     proposal_digest = proposal.digest
     if approval.proposal_digest != proposal_digest:
         raise ApprovalViolation("approval does not match the exact proposal")
-    if now > proposal.expires_at:
+    if now >= proposal.expires_at:
         raise ApprovalViolation("proposal has expired")
-    if now > approval.expires_at:
+    if now >= approval.expires_at:
         raise ApprovalViolation("approval has expired")
+    if approval.approved_at > now:
+        raise ApprovalViolation("approval is in the future")
     if approval.approved_at < proposal.created_at:
         raise ApprovalViolation("approval predates the proposal")
     if proposal_digest in consumed_proposal_digests:

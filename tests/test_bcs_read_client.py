@@ -21,6 +21,57 @@ from invest_agent.brokers.bcs import (
 NOW = datetime(2026, 8, 8, 12, 0, tzinfo=UTC)
 
 
+def catalog_record(isin: str, suffix: str = "") -> dict:
+    return {
+        "ticker": isin + suffix,
+        "isin": isin,
+        "displayName": "Test bond",
+        "instrumentType": "BONDS",
+        "boards": [{"classCode": "TQCB", "exchange": "MOEX"}],
+        "primaryBoard": "TQCB",
+        "tradingCurrency": "RUB",
+        "settlementCurrency": "RUB",
+        "faceValue": 1000,
+        "lotSize": 1,
+        "minimumStep": 0.01,
+        "accruedInt": 1,
+        "scale": 2,
+        "isBlocked": False,
+        "isQualifiedOnly": False,
+        "availableForUnqualified": True,
+    }
+
+
+class CatalogPaginationTests(unittest.TestCase):
+    def test_late_isin_is_not_lost_after_duplicate_contracts_fill_first_page(self):
+        isins = tuple(f"RU{i:010d}" for i in range(51))
+        first = [catalog_record(isin, suffix) for isin in isins[:50] for suffix in ("", ".ALT")]
+        transport = FakeTransport(
+            [json_response(200, first), json_response(200, [catalog_record(isins[-1])])]
+        )
+        client = BcsReadClient(transport=transport, now=lambda: NOW)
+        token = BcsAccessToken("test-access", NOW + timedelta(hours=1))
+        result = client.fetch_instruments_by_isins(token, isins)
+        self.assertEqual({item.isin for item in result}, set(isins))
+        self.assertEqual(transport.calls[1]["url"], INSTRUMENTS_BY_ISINS_URL + "?size=100&page=1")
+
+    def test_repeated_page_is_error_instead_of_partial_catalog(self):
+        isins = tuple(f"RU{i:010d}" for i in range(100))
+        first = [catalog_record(isin) for isin in isins]
+        transport = FakeTransport([json_response(200, first), json_response(200, first)])
+        client = BcsReadClient(transport=transport, now=lambda: NOW)
+        token = BcsAccessToken("test-access", NOW + timedelta(hours=1))
+        with self.assertRaisesRegex(BcsApiError, "nonadvancing-page"):
+            client.fetch_instruments_by_isins(token, isins)
+
+    def test_foreign_isin_in_response_is_rejected(self):
+        transport = FakeTransport([json_response(200, [catalog_record("UNREQUESTED")])])
+        client = BcsReadClient(transport=transport, now=lambda: NOW)
+        token = BcsAccessToken("test-access", NOW + timedelta(hours=1))
+        with self.assertRaisesRegex(BcsApiError, "unexpected-isin"):
+            client.fetch_instruments_by_isins(token, ("REQUESTED",))
+
+
 class FakeTransport:
     def __init__(self, responses: list[HttpResponse]) -> None:
         self.responses = responses
@@ -272,7 +323,7 @@ class BcsReadClientTests(unittest.TestCase):
         self.assertEqual(str(instrument.minimum_step), "0.01")
         self.assertTrue(instrument.is_ruble_bond)
         call = transport.calls[0]
-        self.assertEqual(call["url"], INSTRUMENTS_BY_ISINS_URL)
+        self.assertEqual(call["url"], INSTRUMENTS_BY_ISINS_URL + "?size=100&page=0")
         self.assertEqual(json.loads(call["body"]), {"isins": ["RU000A10TEST"]})
 
     def test_prefers_unblocked_tqcb_contract_when_bcs_returns_duplicate_isin(self) -> None:

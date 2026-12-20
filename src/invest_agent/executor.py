@@ -13,14 +13,24 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from invest_agent.approval import validate_approval
-from invest_agent.brokers.bcs import BcsAccessToken, BcsReadClient
+from invest_agent.approval import ApprovalViolation, validate_approval
+from invest_agent.brokers.bcs import BcsAccessToken, BcsApiError, BcsReadClient
 from invest_agent.brokers.bcs_trade import (
     BcsOrderNotFound,
     BcsOrderState,
     BcsTradeClient,
 )
-from invest_agent.domain import OrderIntent, OrderType, PortfolioSnapshot, ProposalBundle, Side
+from invest_agent.domain import (
+    InstrumentType,
+    OrderIntent,
+    OrderType,
+    PortfolioSnapshot,
+    ProposalBundle,
+    Side,
+    holdings_digest,
+)
+from invest_agent.local_state import state_lock
+from invest_agent.market_observation import validate_market_observation
 from invest_agent.policy import InvestmentPolicy
 from invest_agent.portfolio import BcsPortfolioNormalizer
 from invest_agent.secrets import RefreshTokenStore
@@ -45,15 +55,19 @@ class ExecutionReport:
     started_at: datetime
     updated_at: datetime
     orders: tuple[Mapping[str, Any], ...]
+    error_detail: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "proposal_digest": self.proposal_digest,
             "state": self.state,
             "started_at": self.started_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
             "orders": [dict(order) for order in self.orders],
         }
+        if self.error_detail is not None:
+            payload["error"] = self.error_detail
+        return payload
 
 
 class LocalExecutionStore:
@@ -137,6 +151,7 @@ class LocalExecutionStore:
                 started_at=_aware_datetime(journal["started_at"]),
                 updated_at=_aware_datetime(journal["updated_at"]),
                 orders=tuple(dict(item) for item in journal["orders"]),
+                error_detail=journal.get("error_detail", journal.get("error")),
             )
         except (KeyError, TypeError, ValueError) as error:
             raise ExecutionViolation("execution journal is invalid") from error
@@ -237,6 +252,10 @@ class ExactPackageExecutor:
         self._trade_access_token: BcsAccessToken | None = None
 
     def execute(self, proposal_digest: str) -> ExecutionReport:
+        with state_lock(self._execution_store.root / ".executor.lock", timeout=0):
+            return self._execute_locked(proposal_digest)
+
+    def _execute_locked(self, proposal_digest: str) -> ExecutionReport:
         proposal = self._gate_store.load_proposal(proposal_digest)
         receipt = self._gate_store.load_approval(proposal_digest)
         now = self._now()
@@ -245,17 +264,21 @@ class ExactPackageExecutor:
         journal = self._execution_store.claim(proposal, receipt, now=now)
         if journal["state"] in self.TERMINAL_JOURNAL_STATES:
             return self._execution_store.report(proposal_digest)
+        if journal["state"] not in {"CLAIMED", "PREFLIGHT_PASSED"} or any(
+            row.get("state") != "PLANNED" for row in journal["orders"]
+        ):
+            raise ExecutionViolation("possible prior submission; reconcile before any action")
 
         try:
             snapshot, cash_by_term, read_access = self._refresh_read_session()
-            self._preflight(proposal, snapshot, cash_by_term, read_access)
+            observations = self._preflight(proposal, snapshot, cash_by_term, read_access)
             validate_approval(proposal, receipt.approval, now=self._now())
             journal["state"] = "PREFLIGHT_PASSED"
             self._save(journal)
             trade_access = self._refresh_trade_session()
             self._verify_trade_account(snapshot.account_ref, trade_access)
             validate_approval(proposal, receipt.approval, now=self._now())
-            self._submit_all(proposal, journal)
+            self._submit_all(proposal, journal, observations)
             self._monitor_all(proposal, journal)
         except Exception as error:
             if any(item.get("state") != "PLANNED" for item in journal["orders"]):
@@ -264,6 +287,10 @@ class ExactPackageExecutor:
             else:
                 journal["state"] = "BLOCKED_BEFORE_SUBMISSION"
             journal["error"] = _safe_error_name(error)
+            if isinstance(
+                error, (BcsApiError, ExecutionViolation, TradeProposalError, ApprovalViolation)
+            ):
+                journal["error_detail"] = str(error)
             self._save(journal)
             if isinstance(error, (ExecutionViolation, TradeProposalError)):
                 raise
@@ -272,6 +299,10 @@ class ExactPackageExecutor:
 
     def reconcile(self, proposal_digest: str) -> ExecutionReport:
         """Refresh/cancel existing broker orders; never create a new order."""
+        with state_lock(self._execution_store.root / ".executor.lock", timeout=0):
+            return self._reconcile_locked(proposal_digest)
+
+    def _reconcile_locked(self, proposal_digest: str) -> ExecutionReport:
         proposal = self._gate_store.load_proposal(proposal_digest)
         journal = self._execution_store.load(proposal_digest)
         if journal.get("proposal_id") != proposal.proposal_id:
@@ -284,7 +315,9 @@ class ExactPackageExecutor:
         if not submitted:
             return self._execution_store.report(proposal_digest)
 
-        self._refresh_trade_session()
+        access = self._refresh_trade_session()
+        if proposal.account_ref:
+            self._verify_trade_account(proposal.account_ref, access)
         needs_attention = False
         active = False
         cancel_requested = False
@@ -363,10 +396,18 @@ class ExactPackageExecutor:
         snapshot: PortfolioSnapshot,
         cash_by_settlement_term: dict[str, Decimal],
         access_token: BcsAccessToken,
-    ) -> None:
+    ) -> list:
         now = self._now()
         if now >= proposal.expires_at:
             raise ExecutionViolation("proposal expired before execution preflight")
+        if not proposal.account_ref or proposal.account_ref != snapshot.account_ref:
+            raise ExecutionViolation("approved account missing or changed")
+        if proposal.holdings_digest != holdings_digest(
+            snapshot, reprice=proposal.issuer_cap is not None
+        ):
+            raise ExecutionViolation("portfolio risk inputs changed; refresh the analysis")
+        if proposal.issuer_cap is not None:
+            _check_repriced_risk(proposal, snapshot, self._investment_policy.maximum_drawdown)
         isins = tuple(_order_isin(order) for order in proposal.orders)
         instruments = self._read_client.fetch_instruments_by_isins(access_token, isins)
         by_isin = {instrument.isin: instrument for instrument in instruments}
@@ -381,6 +422,7 @@ class ExactPackageExecutor:
             raise ExecutionViolation("BCS did not return every approved live quote")
 
         current_buy_cash = Decimal("0")
+        market_observations = []
         for order, isin in zip(proposal.orders, isins, strict=True):
             self._investment_policy.validate_order(order)
             if order.order_type is not OrderType.LIMIT or order.limit_price is None:
@@ -400,14 +442,21 @@ class ExactPackageExecutor:
             ):
                 raise ExecutionViolation("current BCS instrument contract changed")
             if order.side is Side.BUY and (
-                instrument.is_qualified_only or not instrument.available_for_unqualified
+                instrument.is_qualified_only
+                or (
+                    not instrument.available_for_unqualified
+                    and not order.broker_eligibility_check_required
+                )
             ):
                 raise ExecutionViolation("approved bond is not available to this investor")
             if order.side is Side.BUY:
-                current_buy_cash += (
+                cost = (
                     instrument.face_value * order.limit_price / Decimal("100")
                     + instrument.accrued_interest
                 ) * order.quantity_units
+                if cost != order.estimated_cash_rub:
+                    raise ExecutionViolation("approved dirty cost changed")
+                current_buy_cash += cost
             if order.side is Side.SELL:
                 matches = [
                     position
@@ -432,11 +481,24 @@ class ExactPackageExecutor:
             )
             if (book.ticker, book.class_code) != (order.ticker, order.class_code):
                 raise ExecutionViolation("BCS order book does not match the approved order")
+            market_observations.extend((quote, book))
+            if order.reference_price is not None:
+                # Compare like sides, never a deliberately passive owner limit.
+                current = (
+                    (book.best_offer or quote.offer)
+                    if order.side is Side.BUY
+                    else (book.best_bid or quote.bid)
+                )
+                reference = order.reference_price
+                if (
+                    not current
+                    or reference <= 0
+                    or current <= 0
+                    or abs(current - reference) * 10000
+                    > reference * self._investment_policy.max_price_drift_bps
+                ):
+                    raise ExecutionViolation("market price drift requires a fresh review")
             if not self._proposal_policy.allow_resting_limit_orders_without_depth:
-                for observed_at in (quote.observed_at, book.observed_at):
-                    age = (now - observed_at).total_seconds()
-                    if age < -5 or age > self._proposal_policy.maximum_quote_age_seconds:
-                        raise ExecutionViolation("BCS quote or order book is stale")
                 levels = book.asks if order.side is Side.BUY else book.bids
                 executable_units = sum(
                     level.quantity
@@ -449,9 +511,19 @@ class ExactPackageExecutor:
                 )
                 if executable_units < order.quantity_units:
                     raise ExecutionViolation(
-                        "current BCS order book cannot fill the exact approved "
-                        "quantity at its limit"
+                        "current BCS order book cannot fill the exact approved quantity "
+                        "at its limit"
                     )
+        checked_at = self._now()
+        for observation in market_observations:
+            try:
+                validate_market_observation(
+                    observation,
+                    now=checked_at,
+                    maximum_age_seconds=self._proposal_policy.maximum_quote_age_seconds,
+                )
+            except ValueError as error:
+                raise ExecutionViolation("BCS quote or order book is stale") from error
         buy_terms = {_settlement_term(order) for order in proposal.orders if order.side is Side.BUY}
         if len(buy_terms) > 1:
             raise ExecutionViolation("approved buys use incompatible settlement terms")
@@ -461,25 +533,42 @@ class ExactPackageExecutor:
             raise ExecutionViolation(
                 f"BCS portfolio has no cash for settlement term {settlement_term}"
             )
-        if current_buy_cash > available_cash:
+        if current_buy_cash * Decimal("1.001") > available_cash:
             raise ExecutionViolation("current free cash is below the approved order-list estimate")
+        return market_observations
 
     def _submit_all(
         self,
         proposal: ProposalBundle,
         journal: dict[str, Any],
+        observations: list,
     ) -> None:
         for order, record in zip(proposal.orders, journal["orders"], strict=True):
             client_order_id = str(record["client_order_id"])
+            approval = self._gate_store.load_approval(proposal.digest).approval
+            validate_approval(proposal, approval, now=self._now())
             try:
                 state = self._trade_client.get_order_status(
                     self._trade_token(), client_order_id=client_order_id
                 )
             except BcsOrderNotFound:
+                token = self._trade_token()
+                approval = self._gate_store.load_approval(proposal.digest).approval
+                now = self._now()
+                validate_approval(proposal, approval, now=now)
+                for observation in observations:
+                    try:
+                        validate_market_observation(
+                            observation,
+                            now=now,
+                            maximum_age_seconds=self._proposal_policy.maximum_quote_age_seconds,
+                        )
+                    except ValueError as error:
+                        raise ExecutionViolation("market data stale before submission") from error
                 record["state"] = "SUBMISSION_INTENT"
                 self._save(journal)
                 ack = self._trade_client.create_limit_order(
-                    self._trade_token(),
+                    token,
                     order=order,
                     client_order_id=client_order_id,
                 )
@@ -508,6 +597,17 @@ class ExactPackageExecutor:
                 except BcsOrderNotFound:
                     active = True
                     continue
+                except BcsApiError as error:
+                    # A transient status-read failure is not evidence that an
+                    # accepted resting order should be cancelled. Keep polling
+                    # the same broker client id until its explicit validity
+                    # deadline; the deadline path below still cancels safely.
+                    record["status_poll_error"] = _safe_error_name(error)
+                    active = True
+                    if self._now() >= order.order_valid_until:
+                        self._cancel_record(record)
+                    continue
+                record.pop("status_poll_error", None)
                 state.validate_against(order)
                 _record_status(record, state)
                 if state.is_terminal:
@@ -569,6 +669,58 @@ class ExactPackageExecutor:
     def _save(self, journal: dict[str, Any]) -> None:
         journal["updated_at"] = self._now().isoformat()
         self._execution_store.save(journal)
+
+
+def _check_repriced_risk(proposal, snapshot, maximum_drawdown):
+    """Use the approved credit assumptions and current valuations before submission."""
+    risk = {isin: (issuer, Decimal(loss)) for isin, _, issuer, loss, _ in proposal.risk_inputs}
+    tickers = {ticker: isin for isin, ticker, *_ in proposal.risk_inputs}
+    if (
+        len(risk) != len(proposal.risk_inputs)
+        or len(tickers) != len(risk)
+        or not 0 < proposal.issuer_cap <= 1
+        or any(not 0 <= loss <= 1 for _, loss in risk.values())
+    ):
+        raise ExecutionViolation("invalid risk assumptions")
+    managed = snapshot.cash_rub
+    values, quantities = {}, {}
+    for position in snapshot.positions:
+        if not position.tradable:
+            continue
+        managed += position.market_value_rub
+        if position.instrument_type is InstrumentType.BOND:
+            isin = tickers.get(position.ticker)
+            if not isin or isin in values:
+                raise ExecutionViolation("unmatched bond in fresh risk check")
+            values[isin] = position.market_value_rub
+            quantities[isin] = position.quantity
+    bought = set()
+    for order in proposal.orders:
+        isin = _order_isin(order)
+        if isin not in risk:
+            raise ExecutionViolation("missing credit assumption for order")
+        if order.side is Side.BUY:
+            bought.add(risk[isin][0])
+            values[isin] = values.get(isin, Decimal(0)) + order.estimated_cash_rub
+        else:
+            if quantities.get(isin, 0) < order.quantity_units:
+                raise ExecutionViolation("sale exceeds current inventory")
+            removed = values[isin] * order.quantity_units / quantities[isin]
+            values[isin] -= removed
+            managed += order.estimated_cash_rub - removed
+    totals, losses = {}, {}
+    for isin, value in values.items():
+        issuer, loss = risk[isin]
+        totals[issuer] = totals.get(issuer, Decimal(0)) + value
+        losses[issuer] = losses.get(issuer, Decimal(0)) + value * loss
+    if managed <= 0 or sum(losses.values()) > managed * maximum_drawdown:
+        raise ExecutionViolation("fresh portfolio exceeds credit stress budget")
+    if bought:
+        cap = sum(totals.values()) * proposal.issuer_cap
+        monitored = {issuer for _, _, issuer, _, flag in proposal.risk_inputs if flag}
+        for issuer in bought | monitored:
+            if totals.get(issuer, 0) > cap or losses.get(issuer, 0) > cap * maximum_drawdown:
+                raise ExecutionViolation("fresh portfolio exceeds issuer budget")
 
 
 def _order_isin(order: OrderIntent) -> str:
