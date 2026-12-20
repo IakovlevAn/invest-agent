@@ -1,11 +1,38 @@
 # Invest Agent — project rules
 
+## Согласования в проекте
+
+Смысл ответа определяй по диалогу. Если владелец ответил «ок», «да»,
+«давай» или другими словами одобрил одно конкретное действие, продолжай
+в согласованных границах. Не проси повторять ответ по шаблону и не
+переспрашивай про технические шаги того же действия. Когда разрешение уже
+есть, не добавляй промежуточный вопрос.
+
+Если согласуется несколько независимых вариантов, изменились существенные
+условия или непонятно, к чему относится ответ, уточни только спорную часть.
+Ответ на отчёт, идею или обсуждение правил сам по себе ничего не запускает.
+Не переноси одобрение между проектами, действиями или получателями.
+Для сделок применяй проверку контекста ниже. Обязательные ограничения
+и проверки самого сервиса остаются в силе.
+
 ## Interface
 
 The user works with this product through Codex conversation. Treat local Python
 commands as internal tools used by Codex, not as the primary product interface.
 Use `.agents/skills/investment-portfolio-agent/SKILL.md` for any portfolio,
 security, market, recommendation, rebalance or trade-related request.
+
+For portfolio reviews and purchases, apply `docs/PORTFOLIO_METHOD.md`.
+Refresh the macro and issuer brief before the single read-only analysis.
+Use `recommend --format json --paper` for recommendations, inspect
+`paper.baskets` and compare the alternatives to cash and matched OFZ.
+Keep this research separate from the trading gate. Show missing inputs and
+conditional results explicitly. The existing credit limits still apply.
+Inspect `paper.baskets.country_risk` on every review. Discuss the financial
+impact of the war, sanctions, a funding squeeze, lower demand and settlement
+disruption even on quiet news days. Report the top risk contributors and
+coverage. If the scenario budget is breached, do not recommend adding risk.
+Never infer a sell order, sale size or a default probability from this stress.
 
 ## Local maintenance
 
@@ -80,8 +107,23 @@ Never infer a new sale instruction from market or credit evidence.
   for example “подтверждаю выставление предложенных заявок” or “покупаем
   предложенные активы”. Codex must bind it internally to the single active digest,
   run `confirm`, and then `execute` that same digest only.
-- Never infer trade approval from a bare “давай”, “ок”, “готово”, a question,
-  conditional wording or approval of an analysis/recommendation.
+- One explicit reply is enough for the single unchanged list just shown.
+  “Закупай”, “да, согласовываю, покупай”, “согласовываю покупку” authorize
+  only buys. “Продавай”, “да, согласовываю, продай”, “согласен на продажу”
+  authorize only sales. No password phrase or second human confirmation.
+  Preserve the entire original message. Never extract a positive fragment.
+  A request to simplify the wording alone never authorizes a trade.
+- If a clear reply fails to parse, diagnose the error, check the exact original
+  text offline and reuse it only within the still-valid unchanged instruction.
+  Check existing receipts and the execution journal before asking again. Never
+  renew a deadline, replay an expired instruction or approve a new list with
+  an old message. Report expiration, cancellation or broker restrictions as such.
+- For a direct reply to one actionable trade question in the same Codex chat,
+  a short affirmative such as “ок” or “да” is sufficient. Register that
+  question with `trade-question` before showing the terms. Use the actual
+  adjacent turns via `confirm --reply-context` as described in the project skill.
+  Never infer trade approval from an isolated acknowledgement, a question,
+  an alternative, a condition or agreement with an analysis or code change.
 - Before submission, recheck current cash, BCS catalogue, live quote/book responses
   and the session. BCS dateTime is the last market update; track response receipt
   separately. Never use a previous-day book or expired response as current.

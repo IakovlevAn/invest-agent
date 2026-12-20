@@ -50,6 +50,7 @@ def terms_for(moex):
     facts = moex.facts
     return {
         "maturity": facts.maturity_date,
+        "benchmark": facts.coupon_benchmark,
         "offer": facts.offer_date,
         "coupon": facts.next_coupon_date,
         "face": facts.face_value,
@@ -316,6 +317,38 @@ def daily_paper(source, report, bonds, checks, client, access_token, cash, root:
         comparison = {"status": "unavailable", "reason": "incomplete_evidence", "comparison": None}
     else:
         comparison = compare(review, quotes, terms, cash, now, max_age)
+    baskets = None
+    if "portfolio" in source:
+        from .basket_research import collect_research
+
+        try:
+            baskets = collect_research(source, quotes, cash, root, terms=terms)
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            ArithmeticError,
+            AttributeError,
+            OSError,
+            RuntimeError,
+        ) as error:
+            baskets = {
+                "status": "unavailable",
+                "mode": "research_only",
+                "reason": type(error).__name__,
+                "orders_created": False,
+            }
+        country = baskets.get("country_risk", {})
+        events = baskets.get("events", {})
+        trial_isins = {leg["isin"] for leg in _positions(comparison.get("comparison") or {})}
+        blocked = set(events.get("pending", {})) | set(events.get("excluded", {}))
+        if comparison["status"] == "eligible" and (
+            country.get("limit_state") not in {"within_scenario_budget", "review"}
+            or bool(trial_isins & blocked)
+            or country.get("funding", {}).get("review_issuers")
+        ):
+            comparison.update(status="conditional", reason="country_or_issuer_review")
+    # Continue marking old observations even when new virtual entries are paused.
     trial, outcome = advance(last, comparison, marks, now, max_age)
     result = {
         "version": VERSION,
@@ -337,4 +370,6 @@ def daily_paper(source, report, bonds, checks, client, access_token, cash, root:
             "Leader by yield is a benchmark, not the live manager allocation.",
         },
     }
+    if baskets is not None:
+        result["baskets"] = baskets
     return json.loads(json.dumps(result, default=str))

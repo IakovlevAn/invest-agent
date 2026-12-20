@@ -232,6 +232,9 @@ class BondPortfolioEnricherTests(unittest.TestCase):
                     offer_percent=None,
                 ),
             ),
+            "undated_quote_with_fresh_trade": replace(
+                moex, market=replace(moex.market, system_moment=None, trade_moment=moex.fetched_at)
+            ),
             "stale_quote": replace(
                 moex,
                 market=replace(
