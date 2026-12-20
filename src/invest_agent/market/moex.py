@@ -173,6 +173,7 @@ class MoexBondMarketData:
     trade_moment: datetime | None
     system_moment: datetime | None
     source_url: str
+    yield_system_moment: datetime | None = None
 
     @property
     def bid_offer_spread_percent_of_face(self) -> Decimal | None:
@@ -756,7 +757,10 @@ def _market_data(
         turnover_today_rub=_decimal(market.get("VALTODAY_RUR")),
         trading_status=_optional_text(market.get("TRADINGSTATUS")),
         trade_moment=_datetime(yields.get("TRADEMOMENT")),
-        system_moment=_first_datetime(yields.get("SYSTIME"), market.get("SYSTIME")),
+        # BID and OFFER are from marketdata. Yield updates have an independent
+        # clock and cannot date the book, even when its own timestamp is absent.
+        system_moment=_datetime(market.get("SYSTIME")),
+        yield_system_moment=_datetime(yields.get("SYSTIME")),
         source_url=source_url,
     )
 
@@ -1045,11 +1049,3 @@ def _datetime(value: Any) -> datetime | None:
     except ValueError as error:
         raise MoexContractError("MOEX datetime value is invalid") from error
     return parsed.replace(tzinfo=MOSCOW_TZ) if parsed.tzinfo is None else parsed
-
-
-def _first_datetime(*values: Any) -> datetime | None:
-    for value in values:
-        result = _datetime(value)
-        if result is not None:
-            return result
-    return None

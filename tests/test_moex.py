@@ -254,6 +254,29 @@ class MoexIssClientTests(unittest.TestCase):
             ["securities,marketdata,marketdata_yields"],
         )
 
+    def test_yield_timestamp_cannot_refresh_an_old_or_undated_quote(self) -> None:
+        for observed in (None, "2026-08-08 13:15:00"):
+            with self.subTest(observed=observed):
+                payload = fixture("moex_bond_market.json")
+                market = payload["marketdata"]
+                market["data"][0][market["columns"].index("SYSTIME")] = observed
+                transport = FakeTransport(
+                    [
+                        response(200, fixture("moex_bond_security.json")),
+                        response(200, payload),
+                    ]
+                )
+                quote = (
+                    MoexIssClient(transport=transport, now=lambda: NOW)
+                    .fetch_bond("RU000A10BS76")
+                    .market
+                )
+                self.assertEqual(quote.yield_system_moment.hour, 17)
+                if observed is None:
+                    self.assertIsNone(quote.system_moment)
+                else:
+                    self.assertEqual(quote.system_moment.hour, 13)
+
     def test_reads_primary_board_bond_market_and_emitter(self) -> None:
         transport = FakeTransport(
             [
@@ -282,6 +305,8 @@ class MoexIssClientTests(unittest.TestCase):
         )
         assert bond.market.trade_moment is not None
         self.assertEqual(bond.market.trade_moment.utcoffset().total_seconds(), 10800)
+        self.assertEqual(bond.market.system_moment.isoformat(), "2026-08-08T17:36:00+03:00")
+        self.assertEqual(bond.market.yield_system_moment.isoformat(), "2026-08-08T17:28:00+03:00")
         self.assertEqual(emitter.short_title, "ООО ВУШ")
         self.assertEqual(emitter.inn, "9717068640")
 

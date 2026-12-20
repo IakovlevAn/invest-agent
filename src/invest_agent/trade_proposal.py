@@ -159,6 +159,7 @@ class ExactTradeProposalBuilder:
         actions: tuple[tuple[str, Side], ...],
         available_cash_rub: Decimal | None = None,
         requested_buys: tuple[RequestedBuy, ...] = (),
+        sale_floors: Mapping[str, tuple[int, Decimal]] | None = None,
     ) -> ProposalBundle:
         if report.snapshot_digest != snapshot.digest:
             raise TradeProposalError("manager report and live portfolio snapshot do not match")
@@ -169,6 +170,27 @@ class ExactTradeProposalBuilder:
             raise TradeProposalError("at least one exact manager action is required")
         if len({isin for isin, _ in normalized_actions}) != len(normalized_actions):
             raise TradeProposalError("an ISIN may occur only once in an exact order list")
+        if sale_floors is not None:
+            if requested_buys or set(normalized_actions) != {
+                (isin, Side.SELL) for isin in sale_floors
+            }:
+                raise TradeProposalError("sale floors require an exact sell-only list")
+            for isin, (units, floor) in sale_floors.items():
+                if (
+                    type(units) is not int
+                    or units <= 0
+                    or not isinstance(floor, Decimal)
+                    or not floor.is_finite()
+                    or floor <= 0
+                ):
+                    raise TradeProposalError("invalid sale terms")
+                matches = [d for d in report.decisions if d.isin == isin]
+                if (
+                    len(matches) != 1
+                    or matches[0].action is not ManagerAction.REDUCE_RISK
+                    or matches[0].recommended_reduce_units != units
+                ):
+                    raise TradeProposalError("sale quantity differs from the current reduction")
         requests = {item.isin: item for item in requested_buys}
         if requested_buys:
             if len(requests) != len(requested_buys) or set(normalized_actions) != {
@@ -231,6 +253,7 @@ class ExactTradeProposalBuilder:
                 available_cash_rub=available_cash,
                 created_at=created_at,
                 requested_buy=requests.get(isin),
+                sale_floor=sale_floors[isin] if sale_floors is not None else None,
             )
             for isin, side, target_amount, _ in targets
         )
@@ -327,6 +350,7 @@ class ExactTradeProposalBuilder:
         available_cash_rub: Decimal,
         created_at: datetime,
         requested_buy: RequestedBuy | None = None,
+        sale_floor: tuple[int, Decimal] | None = None,
     ) -> OrderIntent:
         blockers: list[str] = []
         if instrument.isin == "" or not instrument.is_ruble_bond:
@@ -373,7 +397,17 @@ class ExactTradeProposalBuilder:
             blockers.append("BCS face value or lot size is invalid")
         if blockers:
             raise TradeProposalError("; ".join(blockers))
-        if requested_buy is not None:
+        if sale_floor is not None:
+            units, floor = sale_floor
+            if side is not Side.SELL or requested_buy is not None:
+                raise TradeProposalError("a sale floor applies only to a sale")
+            if floor % instrument.minimum_step or units % instrument.lot_size:
+                raise TradeProposalError("sale terms do not match BCS tick or lot size")
+            # A limit can wait above the bid. The owner's floor never follows it down.
+            if not quote.bid or quote.bid <= 0 or not order_book.best_bid:
+                raise TradeProposalError("sale requires an observed bid")
+            limit_price = floor
+        elif requested_buy is not None:
             if side is not Side.BUY or requested_buy.isin != instrument.isin:
                 raise TradeProposalError("requested buy does not match the instrument")
             if requested_buy.units % instrument.lot_size:
@@ -399,8 +433,11 @@ class ExactTradeProposalBuilder:
             position = _find_position(snapshot, instrument)
             if position.market_value_rub <= 0:
                 raise TradeProposalError("current position market value is not positive")
-            target_fraction = min(Decimal("1"), target_amount_rub / position.market_value_rub)
-            requested_units = position.quantity * target_fraction
+            # Multiply first: 90 * (1 / 90) can round down to less than one unit.
+            requested_units = min(
+                position.quantity,
+                position.quantity * target_amount_rub / position.market_value_rub,
+            )
             requested_lots = int(
                 (requested_units / Decimal(instrument.lot_size)).to_integral_value(
                     rounding=ROUND_FLOOR
@@ -444,6 +481,8 @@ class ExactTradeProposalBuilder:
                     "BCS order book has less than one full lot at the limit price"
                 )
 
+        if sale_floor is not None and lots * instrument.lot_size != sale_floor[0]:
+            raise TradeProposalError("sale requires the full requested amount")
         estimated_cash = dirty_lot_value * lots
         return OrderIntent(
             instrument_uid=f"BCS:{instrument.primary_board}:{instrument.isin}",
@@ -556,7 +595,7 @@ class LocalTradeGateStore:
             raise TradeProposalError("stored approval is not executable")
         if receipt.orders_created:
             raise TradeProposalError("stored approval unexpectedly claims created orders")
-        if receipt.confirmation_mode not in {"EXACT_DIGEST_TEXT", "CODEX_SEMANTIC"}:
+        if receipt.confirmation_mode not in {"EXACT_DIGEST_TEXT", "CODEX_SEMANTIC", "CODEX_REPLY"}:
             raise TradeProposalError("stored approval confirmation mode is invalid")
         evidence = receipt.confirmation_evidence_digest
         if evidence is not None and (
@@ -564,7 +603,7 @@ class LocalTradeGateStore:
             or any(character not in "0123456789abcdef" for character in evidence)
         ):
             raise TradeProposalError("stored approval confirmation evidence is invalid")
-        if receipt.confirmation_mode == "CODEX_SEMANTIC" and evidence is None:
+        if receipt.confirmation_mode in {"CODEX_SEMANTIC", "CODEX_REPLY"} and evidence is None:
             raise TradeProposalError("semantic approval has no confirmation evidence")
         return receipt
 
@@ -668,21 +707,36 @@ class CodexConfirmationGate:
         self,
         *,
         proposal_digest: str,
-        user_message: str,
+        user_message: str | None = None,
+        reply_context: dict | None = None,
         approved_by: str = "portfolio-owner-via-codex-semantic",
     ) -> ConfirmationReceipt:
         digest = _validated_digest(proposal_digest)
         self._store.ensure_not_revoked(digest)
-        normalized_message = validate_semantic_confirmation(user_message)
         if self._store.approval_exists(digest):
             raise ApprovalViolation("proposal was already confirmed")
         proposal = self._store.load_proposal(digest)
-        _validate_semantic_scope(normalized_message, proposal)
         now = self._now()
-        if self._store.active_unapproved_digests(now=now) != (digest,):
-            raise ApprovalViolation("semantic confirmation requires exactly one active proposal")
         if now >= proposal.expires_at:
             raise ApprovalViolation("proposal has expired")
+        if self._store.active_unapproved_digests(now=now) != (digest,):
+            raise ApprovalViolation("semantic confirmation requires exactly one active proposal")
+        # A stale list is a state problem. Rewording a reply cannot fix it.
+        if reply_context is not None:
+            from invest_agent.trade_dialog import reply_evidence
+
+            if user_message is not None:
+                raise ApprovalViolation("provide one original reply, not two")
+            evidence = reply_evidence(self._store, proposal, reply_context, now)
+            mode = "CODEX_REPLY"
+            approved_by = "portfolio-owner-via-codex-direct-reply"
+        else:
+            if user_message is None:
+                raise ApprovalViolation("missing confirmation")
+            normalized_message = validate_semantic_confirmation(user_message)
+            _validate_semantic_scope(normalized_message, proposal)
+            evidence = _confirmation_evidence_digest(user_message)
+            mode = "CODEX_SEMANTIC"
         approval_expires = min(
             proposal.expires_at,
             now + timedelta(seconds=self._approval_ttl_seconds),
@@ -700,9 +754,11 @@ class CodexConfirmationGate:
             proposal_id=proposal.proposal_id,
             state="APPROVED_AWAITING_ISOLATED_EXECUTOR",
             orders_created=False,
-            confirmation_mode="CODEX_SEMANTIC",
-            confirmation_evidence_digest=_confirmation_evidence_digest(user_message),
+            confirmation_mode=mode,
+            confirmation_evidence_digest=evidence,
         )
+        if self._store.active_unapproved_digests(now=self._now()) != (digest,):
+            raise ApprovalViolation("proposal changed during confirmation")
         self._store.save_approval(receipt)
         return receipt
 
@@ -716,19 +772,40 @@ def proposal_as_dict(proposal: ProposalBundle) -> dict[str, Any]:
     payload["proposal_digest"] = proposal.digest
     payload["confirmation_mode"] = "CODEX_SEMANTIC"
     side_examples = {
-        frozenset({Side.BUY}): "Да, покупаем предложенные активы",
-        frozenset({Side.SELL}): "Да, продаем предложенные позиции",
+        frozenset({Side.BUY}): "Закупай",
+        frozenset({Side.SELL}): "Продавай",
     }
     payload["confirmation_examples"] = [
         "Подтверждаю выставление всех предложенных заявок",
     ]
     side_example = side_examples.get(frozenset(order.side for order in proposal.orders))
     if side_example is not None:
-        payload["confirmation_examples"].append(side_example)
+        payload["confirmation_examples"].insert(0, side_example)
     payload["state"] = "PENDING_EXPLICIT_CONFIRMATION"
     payload["orders_created"] = False
     payload["broker_executor_available"] = True
     return payload
+
+
+# Acknowledgements can surround an explicit instruction, but cannot replace it.
+# Only a single trade clause is allowed. The complete message is checked for
+# vetoes first, and the original, unmodified text remains the receipt evidence.
+_ASSENT = r"(?:я )?(?:согласовываю|подтверждаю|одобряю)"
+_ACTION = (
+    r"(?:купи|покупай|покупаем|докупи|докупай|докупаем|закупи|закупай|закупаем|"
+    r"продай|продавай|продаем|перевыставляй|давай (?:покупать|закупать|продавать))"
+)
+_TRADE_CLAUSE = re.compile(
+    r"(?:(?:да|ок|давай)[, .!]+)*"
+    rf"(?:(?:{_ASSENT}[, .!]+(?:давай[, .!]+)?)?{_ACTION}"
+    r"(?: (?:этот пакет|(?:все )?(?:предложенные )?(?:активы|позиции|бумаги|заявки)))?"
+    r"|(?:я )?соглас(?:ен|на) на (?:продажу|покупку|закупку)"
+    rf"|{_ASSENT} (?:выставление (?:всех |обеих )?"
+    r"(?:предложенных )?заявок(?: на (?:покупку|продажу))?"
+    r"|(?:покупку|закупку|продажу)(?: (?:всех )?(?:предложенных )?(?:бумаг|активов|позиций))?)"
+    r"|делаешь закупку \(даю свое подтверждение\)?)"
+    rf"(?:[, .!]+(?:давай|{_ASSENT}))?"
+)
 
 
 def validate_semantic_confirmation(user_message: str) -> str:
@@ -749,33 +826,24 @@ def validate_semantic_confirmation(user_message: str) -> str:
         normalized,
     ):
         raise ApprovalViolation("text contradicts or qualifies the trade confirmation")
-    # Only independently recognisable UI requests may accompany the trade.
+    # A separate request about confirmation wording is never itself an approval.
     clauses = [
         line
         for line in lines
         if not (
             re.fullmatch(
                 r"(?:и )?(?:(?:исправь код и )?упрости интерфейс|"
-                r"убери (?:технический )?термин из интерфейса)[.!]?",
+                r"убери (?:технический )?термин из интерфейса|"
+                r"упрости (?:это правило|правило подтверждения|подтверждение)"
+                r"(?:,? я тебе доверяю)?)[.!]?",
                 line,
             )
         )
     ]
-    if len(clauses) != 1:
+    if not clauses:
         raise ApprovalViolation("text contradicts or qualifies the trade confirmation")
-    clause = clauses[0].removeprefix("- ").rstrip(".!")
-    if not re.fullmatch(
-        r"(?:(?:да|ок|давай)[, ]+)*"
-        r"(?:(?:покупаем|покупай|докупай|докупаем|закупай|закупаем|продаем|продавай|"
-        r"перевыставляй)(?: (?:этот пакет|(?:все )?(?:предложенные )?"
-        r"(?:активы|позиции|бумаги|заявки)))?"
-        r"|(?:подтверждаю|одобряю) (?:выставление (?:всех |обеих )?"
-        r"(?:предложенных )?заявок(?: на (?:покупку|продажу))?"
-        r"|(?:покупку|продажу)(?: (?:всех )?(?:предложенных )?(?:бумаг|активов|позиций))?)"
-        r"|делаешь закупку \(даю свое подтверждение\)?)"
-        r"(?:[, ]+(?:давай|подтверждаю))?",
-        clause,
-    ):
+    clause = " ".join(clauses).removeprefix("- ").rstrip(".!")
+    if not _TRADE_CLAUSE.fullmatch(clause):
         raise ApprovalViolation(
             "semantic confirmation must explicitly authorize the proposed trades"
         )
@@ -795,7 +863,7 @@ def _validate_semantic_scope(
     if "обеих" in normalized_message.split() and len(proposal.orders) != 2:
         raise ApprovalViolation("semantic confirmation order count does not match the proposal")
     proposal_sides = {order.side for order in proposal.orders}
-    mentions_buy = re.search(r"\b(?:покуп\w*|докуп\w*|закуп\w*)", normalized_message) is not None
+    mentions_buy = bool(re.search(r"\b(?:купи|покуп\w*|докуп\w*|закуп\w*)", normalized_message))
     mentions_sell = re.search(r"\b(?:прода\w*|продаж\w*)", normalized_message) is not None
     mentioned_sides = {
         side

@@ -235,6 +235,88 @@ def new_candidate(*, amount: str = "12000", emitter_id: int = 4):
 
 
 class ExactTradeProposalTests(unittest.TestCase):
+    def test_explicit_sale_floors_bind_prices_and_do_not_create_authority(self):
+        from invest_agent.cli import _sale_floors
+
+        policy, report, snapshot = basket_report_and_snapshot()
+        decisions = tuple(
+            replace(
+                d,
+                action=ManagerAction.REDUCE_RISK,
+                recommended_reduce_units=n,
+                recommended_reduce_rub=Decimal(1000 * n),
+            )
+            for d, n in zip(report.decisions, (8, 1), strict=True)
+        )
+        report = replace(report, decisions=decisions)
+        builder = ExactTradeProposalBuilder(
+            client=MultiFakeBcsClient(),
+            investment_policy=policy,
+            manager_policy=ManagerPolicy.from_toml(POLICY_PATH),
+            proposal_policy=TradeProposalPolicy.from_toml(POLICY_PATH),
+            now=lambda: NOW,
+        )
+        first, second = decisions
+        terms = _sale_floors([f"{first.isin}:8:99.89", f"{second.isin}:1:99.88"])
+        actions = tuple((d.isin, Side.SELL) for d in decisions)
+
+        def build(limits, sides=actions):
+            return builder.build_manager_actions(
+                report=report,
+                snapshot=snapshot,
+                access_token=object(),
+                actions=sides,
+                sale_floors=limits,
+            )
+
+        proposal = build(terms)
+        for order in proposal.orders:
+            self.assertEqual((order.quantity_units, order.limit_price), terms[order.ticker])
+            self.assertEqual(order.reference_price, Decimal("99.90"))
+        with self.assertRaises(TradeProposalError):
+            build(terms, ((first.isin, Side.BUY), (second.isin, Side.SELL)))
+        with self.assertRaises(TradeProposalError):
+            build({first.isin: terms[first.isin]})
+        for bad in ((9, "99.89"), (7, "99.89"), (8, "99.855"), (8, "NaN")):
+            with self.subTest(bad=bad), self.assertRaises(TradeProposalError):
+                build({**terms, first.isin: (bad[0], Decimal(bad[1]))})
+        resting = {**terms, first.isin: (8, Decimal("99.91"))}
+        waiting = build(resting)
+        self.assertEqual(waiting.orders[0].limit_price, Decimal("99.91"))
+        self.assertEqual(waiting.orders[0].quantity_units, 8)
+        self.assertEqual(waiting.orders[0].reference_price, Decimal("99.90"))
+        self.assertNotEqual(proposal.digest, waiting.digest)
+        strict = ExactTradeProposalBuilder(
+            client=MultiFakeBcsClient(),
+            investment_policy=policy,
+            manager_policy=ManagerPolicy.from_toml(POLICY_PATH),
+            proposal_policy=replace(
+                TradeProposalPolicy.from_toml(POLICY_PATH),
+                allow_resting_limit_orders_without_depth=False,
+            ),
+            now=lambda: NOW,
+        )
+        with self.assertRaises(TradeProposalError):
+            strict.build_manager_actions(
+                report=report,
+                snapshot=snapshot,
+                access_token=object(),
+                actions=actions,
+                sale_floors=resting,
+            )
+        with tempfile.TemporaryDirectory() as d:
+            store = LocalTradeGateStore(Path(d))
+            store.save_proposal(proposal)
+            self.assertFalse(store.approval_exists(proposal.digest))
+            gate = CodexConfirmationGate(store=store, approval_ttl_seconds=600, now=lambda: NOW)
+            with self.assertRaises(ApprovalViolation):
+                gate.confirm_semantic(proposal_digest=proposal.digest, user_message="давай")
+            receipt = gate.confirm_semantic(
+                proposal_digest=proposal.digest,
+                user_message="согласен на продажу",
+            )
+            self.assertFalse(receipt.orders_created)
+
     def _build_basket(self, report, snapshot, actions):
         return ExactTradeProposalBuilder(
             client=MultiFakeBcsClient(),
@@ -768,6 +850,46 @@ class ExactTradeProposalTests(unittest.TestCase):
                         proposal_digest=proposal.digest,
                         user_message=message,
                     )
+
+    def test_short_consent_binds_only_the_explicit_side_once(self) -> None:
+        _, report, snapshot = manager_report_and_snapshot()
+        proposal = self._build_basket(report, snapshot, ((ISIN, Side.SELL),))
+        with tempfile.TemporaryDirectory() as directory:
+            store = LocalTradeGateStore(Path(directory))
+            store.save_proposal(proposal)
+            gate = CodexConfirmationGate(store=store, approval_ttl_seconds=600, now=lambda: NOW)
+            for message in (
+                "согласен",
+                "всё понятно",
+                "упрости подтверждение",
+                "согласен на покупку",
+                "согласен на продажу?",
+                "согласен на продажу части",
+                "согласен на продажу\nстоп",
+                "давай",
+                "ок",
+                "не согласен на продажу",
+                "согласен на продажу если цена вырастет",
+                "согласен на продажу и покупку",
+                "упрости это правило\nне продавай\nсогласен на продажу",
+            ):
+                with self.subTest(message=message), self.assertRaises(ApprovalViolation):
+                    gate.confirm_semantic(proposal_digest=proposal.digest, user_message=message)
+                self.assertFalse(store.approval_exists(proposal.digest))
+            consent = "Упрости интерфейс.\n\nСогласен на продажу"
+            receipt = gate.confirm_semantic(proposal_digest=proposal.digest, user_message=consent)
+            self.assertEqual(receipt.approval.proposal_digest, proposal.digest)
+            self.assertFalse(receipt.orders_created)
+            with self.assertRaises(ApprovalViolation):
+                gate.confirm_semantic(proposal_digest=proposal.digest, user_message=consent)
+
+    def test_short_consent_requires_an_explicit_action(self) -> None:
+        for phrase in ("согласен на продажу", "я согласна на покупку"):
+            self.assertEqual(validate_semantic_confirmation(phrase), phrase)
+        self.assertEqual(
+            validate_semantic_confirmation("упрости подтверждение\n\nсогласен на продажу "),
+            "согласен на продажу",
+        )
 
     def test_semantic_confirmation_targets_only_latest_active_package(self) -> None:
         policy, report, snapshot = manager_report_and_snapshot()

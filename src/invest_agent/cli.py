@@ -172,6 +172,12 @@ def build_parser() -> argparse.ArgumentParser:
     proposal.add_argument("--isin", help="Exact ISIN from the manager report")
     proposal.add_argument("--side", choices=("BUY", "SELL"))
     proposal.add_argument(
+        "--sale-floor",
+        action="append",
+        metavar="ISIN:UNITS:MIN_PRICE",
+        help="Keep exact sale terms for all matching manager reductions",
+    )
+    proposal.add_argument(
         "--recommended-buys",
         action="store_true",
         help="Build an exact list from all funded buys in the freshly constrained report",
@@ -199,6 +205,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exclude a stale or otherwise non-actionable buy ISIN before cash allocation",
     )
 
+    question = commands.add_parser(
+        "trade-question", help="Bind a direct trade question to the current Codex turn"
+    )
+    question.add_argument("--digest", required=True)
+    question.add_argument("--turn-id", required=True)
+
     confirm = commands.add_parser(
         "confirm",
         help="Record an explicit semantic Codex confirmation without sending an order",
@@ -207,6 +219,11 @@ def build_parser() -> argparse.ArgumentParser:
     confirmation_input = confirm.add_mutually_exclusive_group(required=True)
     confirmation_input.add_argument("--user-confirmation")
     confirmation_input.add_argument("--confirmation-file", type=Path)
+    confirmation_input.add_argument(
+        "--reply-context",
+        action="store_true",
+        help="Read two adjacent Codex turns as JSON from stdin for a direct short reply",
+    )
     confirm.add_argument("--format", choices=("text", "json"), default="text")
 
     cancel_request = commands.add_parser(
@@ -281,21 +298,23 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "proposal" and args.orders_file:
             if any(
-                (args.isin, args.side, args.action, args.recommended_buys, args.exclude_buy_isin)
+                (
+                    args.isin,
+                    args.side,
+                    args.action,
+                    args.sale_floor,
+                    args.recommended_buys,
+                    args.exclude_buy_isin,
+                )
             ):
                 raise TradeProposalError("--orders-file cannot be combined with manager actions")
-            from invest_agent.requested_purchase import reusable_requested_proposal
+            from invest_agent.requested_purchase import saved_purchase_status
 
-            prior = reusable_requested_proposal(
+            payload = saved_purchase_status(
                 args.orders_file,
                 LocalTradeGateStore(TRADE_GATE_ROOT),
             )
-            if prior is not None:
-                payload = proposal_as_dict(prior)
-                payload["existing_request"] = True
-                payload["approval_already_recorded"] = LocalTradeGateStore(
-                    TRADE_GATE_ROOT
-                ).approval_exists(prior.digest)
+            if payload is not None:
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
                 return 0
         if args.command == "history-report":
@@ -370,6 +389,13 @@ def main(argv: list[str] | None = None) -> int:
                     f"Последнее обновление: {report.updated_at.isoformat()}"
                 )
             return 0
+        if args.command == "trade-question":
+            from invest_agent.trade_dialog import register_question
+
+            store = LocalTradeGateStore(TRADE_GATE_ROOT)
+            proposal = store.load_proposal(args.digest)
+            print(register_question(store, proposal, turn_id=args.turn_id, now=datetime.now(UTC)))
+            return 0
         if args.command == "confirm":
             proposal_policy = TradeProposalPolicy.from_toml(POLICY_FILE)
             receipt = CodexConfirmationGate(
@@ -382,6 +408,7 @@ def main(argv: list[str] | None = None) -> int:
                     if args.confirmation_file
                     else args.user_confirmation
                 ),
+                reply_context=json.load(sys.stdin) if args.reply_context else None,
             )
             if args.format == "json":
                 print(json.dumps(receipt.as_dict(), ensure_ascii=False, indent=2))
@@ -589,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
                     access_token=session.access_token,
                     actions=actions,
                     available_cash_rub=proposal_cash_rub,
+                    sale_floors=_sale_floors(args.sale_floor),
                 )
                 payload = proposal_as_dict(proposal)
                 payload["user_facing_name"] = "список заявок"
@@ -851,6 +879,22 @@ def _selected_manager_actions(args, report) -> tuple[tuple[str, Side], ...]:
     if not actions:
         raise TradeProposalError("fresh recommendation has no funded purchases")
     return actions
+
+
+def _sale_floors(entries):
+    if not entries:
+        return None
+    result = {}
+    for entry in entries:
+        try:
+            isin, units, price = entry.split(":")
+            isin = isin.strip().upper()
+            if not isin or isin in result:
+                raise ValueError
+            result[isin] = (int(units), Decimal(price))
+        except (ValueError, ArithmeticError) as error:
+            raise TradeProposalError("expected unique ISIN:UNITS:MIN_PRICE") from error
+    return result
 
 
 def _parse_exact_actions(args) -> tuple[tuple[str, Side], ...]:
