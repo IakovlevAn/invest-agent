@@ -19,6 +19,8 @@ from typing import Any
 
 from invest_agent.approval import ApprovalViolation, validate_approval
 from invest_agent.brokers.bcs import (
+    LQDT_ISIN,
+    MTSS_ISIN,
     BcsAccessToken,
     BcsInstrument,
     BcsOrderBook,
@@ -35,8 +37,16 @@ from invest_agent.domain import (
     Side,
     holdings_digest,
 )
+from invest_agent.liquidity_fund import (
+    FEE_RESERVE,
+    affordable_units,
+    fund_exposure,
+    lqdt_contract,
+    lqdt_market,
+)
 from invest_agent.manager import ManagerAction, ManagerPolicy, PortfolioManagerReport
 from invest_agent.market_observation import validate_market_observation
+from invest_agent.mtss_reduction import holding, reduction, valid_market
 from invest_agent.policy import InvestmentPolicy
 
 
@@ -170,6 +180,15 @@ class ExactTradeProposalBuilder:
             raise TradeProposalError("at least one exact manager action is required")
         if len({isin for isin, _ in normalized_actions}) != len(normalized_actions):
             raise TradeProposalError("an ISIN may occur only once in an exact order list")
+        mtss = any(i == MTSS_ISIN for i, _ in normalized_actions)
+        if mtss and (
+            normalized_actions != ((MTSS_ISIN, Side.SELL),)
+            or requested_buys
+            or sale_floors is not None
+            or not self._manager_policy
+            or report.data_failures
+        ):
+            raise TradeProposalError("MTSS requires a separate verified concentration review")
         if sale_floors is not None:
             if requested_buys or set(normalized_actions) != {
                 (isin, Side.SELL) for isin in sale_floors
@@ -192,6 +211,14 @@ class ExactTradeProposalBuilder:
                 ):
                     raise TradeProposalError("sale quantity differs from the current reduction")
         requests = {item.isin: item for item in requested_buys}
+        fund_buy = LQDT_ISIN in requests
+        if any(isin == LQDT_ISIN for isin, _ in normalized_actions) and not (
+            fund_buy
+            and len(requested_buys) == 1
+            and snapshot.is_iis
+            and self._manager_policy is not None
+        ):
+            raise TradeProposalError("LQDT requires a separate exact IIS purchase")
         if requested_buys:
             if len(requests) != len(requested_buys) or set(normalized_actions) != {
                 (isin, Side.BUY) for isin in requests
@@ -200,11 +227,20 @@ class ExactTradeProposalBuilder:
             if report.data_failures:
                 raise TradeProposalError("source failures require review before exact purchases")
             known = {item.isin for item in (*report.decisions, *report.new_bond_candidates)}
-            if set(requests) - known:
+            if not fund_buy and set(requests) - known:
                 raise TradeProposalError("requested buy has no current issuer/risk evidence")
             targets = tuple(
                 (isin, side, Decimal("0"), ("exact quantity and limit chosen by owner",))
                 for isin, side in normalized_actions
+            )
+        elif mtss:
+            targets = (
+                (
+                    MTSS_ISIN,
+                    Side.SELL,
+                    Decimal(0),
+                    ("partial sale toward the issuer concentration warning weight",),
+                ),
             )
         else:
             targets = tuple(
@@ -216,9 +252,9 @@ class ExactTradeProposalBuilder:
             tuple(isin for isin, _ in normalized_actions),
         )
         by_isin = {instrument.isin: instrument for instrument in instruments}
-        if len(by_isin) != len(normalized_actions) or any(
-            isin not in by_isin for isin, _ in normalized_actions
-        ):
+        if len(instruments) != len(normalized_actions) or set(by_isin) != {
+            isin for isin, _ in normalized_actions
+        }:
             raise TradeProposalError("BCS did not resolve every exact instrument once")
         quote_items = self._client.fetch_quotes(
             access_token,
@@ -228,7 +264,7 @@ class ExactTradeProposalBuilder:
             ),
         )
         by_pair = {(quote.ticker, quote.class_code): quote for quote in quote_items}
-        if len(by_pair) != len(normalized_actions):
+        if len(quote_items) != len(normalized_actions) or len(by_pair) != len(normalized_actions):
             raise TradeProposalError("BCS did not return every current quote once")
         books = {
             isin: self._client.fetch_order_book(
@@ -242,6 +278,21 @@ class ExactTradeProposalBuilder:
         available_cash = snapshot.cash_rub if available_cash_rub is None else available_cash_rub
         if available_cash < 0:
             raise TradeProposalError("available cash cannot be negative")
+        if mtss:
+            instrument = by_isin[MTSS_ISIN]
+            quote = _required_quote(by_pair, instrument)
+            if not valid_market(instrument, quote, books[MTSS_ISIN]):
+                raise TradeProposalError("MTSS market is not verified")
+            try:
+                units, _, _ = reduction(
+                    snapshot,
+                    [(d.isin, d.ticker, d.emitter_id, None, False) for d in report.decisions],
+                    quote.bid,
+                    self._investment_policy.position_concentration_warning_share,
+                )
+            except ValueError as exc:
+                raise TradeProposalError(str(exc)) from exc
+            sale_floors = {MTSS_ISIN: (units, quote.bid)}
         orders = tuple(
             self._exact_order(
                 snapshot=snapshot,
@@ -273,8 +324,11 @@ class ExactTradeProposalBuilder:
                     position.market_value_rub * Decimal(order.quantity_units) / position.quantity
                 )
                 sale_value_change += order.estimated_cash_rub - amount
+                if mtss:
+                    sale_value_change -= order.estimated_cash_rub * FEE_RESERVE
             projected_actions.append((isin, side, amount))
-        exact_actions = tuple(projected_actions)
+        # A fund purchase does not increase the bond denominator or issuer limits.
+        exact_actions = tuple(x for x in projected_actions if x[0] not in {LQDT_ISIN, MTSS_ISIN})
         projected_return, comparable_coverage = _projected_return(report, exact_actions)
         if self._manager_policy is not None:
             _validate_exact_issuer_limits(
@@ -282,14 +336,18 @@ class ExactTradeProposalBuilder:
                 exact_actions,
                 self._manager_policy,
                 self._investment_policy.maximum_drawdown,
+                check_monitored=fund_buy,
             )
+        fund_cost = total_buy_cash if fund_buy else Decimal(0)
+        managed_after = report.managed_value_rub + sale_value_change - fund_cost * FEE_RESERVE
+        if (fund_buy or mtss) and managed_after <= 0:
+            raise TradeProposalError("missing managed portfolio value")
         projected_stress_loss = _projected_credit_stress_package(
-            replace(
-                report,
-                managed_value_rub=report.managed_value_rub + sale_value_change,
-            ),
+            replace(report, managed_value_rub=managed_after),
             exact_actions,
         )
+        if fund_buy:
+            projected_stress_loss += (fund_exposure(snapshot) + fund_cost) / managed_after
         proposal = ProposalBundle(
             proposal_id=str(uuid.uuid4()),
             portfolio_snapshot_digest=snapshot.digest,
@@ -321,7 +379,22 @@ class ExactTradeProposalBuilder:
                     (
                         *(reason for _, _, _, rationale in targets for reason in rationale),
                         "BCS catalogue, quote and order book verified with a read-only token",
-                        "estimated cash includes accrued interest but excludes broker fees",
+                        *(
+                            (
+                                "LQDT limit in RUB per unit, commission reserved separately",
+                                "credit stress includes full fund exposure as an upper bound",
+                                "comparable return covers bonds only",
+                            )
+                            if fund_buy
+                            else (
+                                "MTSS price in RUB per share, before fees",
+                                "comparable return covers bonds only",
+                            )
+                            if mtss
+                            else (
+                                "estimated cash includes accrued interest but excludes broker fees",
+                            )
+                        ),
                         "comparable yield coverage after exact orders: "
                         f"{comparable_coverage:.2%}; unobserved yields are excluded",
                         *(
@@ -353,7 +426,28 @@ class ExactTradeProposalBuilder:
         sale_floor: tuple[int, Decimal] | None = None,
     ) -> OrderIntent:
         blockers: list[str] = []
-        if instrument.isin == "" or not instrument.is_ruble_bond:
+        fund = instrument.isin == LQDT_ISIN
+        stock = instrument.isin == MTSS_ISIN
+        if stock:
+            if (
+                not valid_market(instrument, quote, order_book)
+                or side is not Side.SELL
+                or sale_floor is None
+                or sale_floor[1] != quote.bid
+                or requested_buy is not None
+            ):
+                raise TradeProposalError("invalid MTSS reduction")
+        elif fund:
+            if (
+                not lqdt_contract(instrument)
+                or side is not Side.BUY
+                or requested_buy is None
+                or not snapshot.is_iis
+            ):
+                raise TradeProposalError("LQDT requires an eligible RUB MOEX fund on IIS")
+            if not lqdt_market(quote, order_book, instrument.minimum_step):
+                raise TradeProposalError("LQDT quote and book must agree")
+        elif instrument.isin == "" or not instrument.is_ruble_bond:
             blockers.append("BCS instrument is not a ruble bond")
         if instrument.is_blocked:
             blockers.append("BCS marks the instrument class as blocked")
@@ -393,7 +487,7 @@ class ExactTradeProposalBuilder:
             blockers.append("BCS has no quote for the requested limit side")
         if instrument.minimum_step <= 0:
             blockers.append("BCS minimum price step is invalid")
-        if instrument.face_value <= 0 or instrument.lot_size <= 0:
+        if (not (fund or stock) and instrument.face_value <= 0) or instrument.lot_size <= 0:
             blockers.append("BCS face value or lot size is invalid")
         if blockers:
             raise TradeProposalError("; ".join(blockers))
@@ -418,8 +512,19 @@ class ExactTradeProposalBuilder:
         else:
             assert raw_price is not None
             limit_price = _align_price(raw_price, instrument.minimum_step, side)
+        if fund:
+            if limit_price > raw_price * (
+                1 + Decimal(self._investment_policy.max_price_drift_bps) / 10000
+            ):
+                raise TradeProposalError("LQDT limit exceeds the live ask tolerance")
+            if requested_buy.units > affordable_units(available_cash_rub, limit_price):
+                raise TradeProposalError("insufficient settlement cash including fee reserve")
         dirty_unit_value = (
-            instrument.face_value * limit_price / Decimal("100") + instrument.accrued_interest
+            limit_price
+            if fund or stock
+            else (
+                instrument.face_value * limit_price / Decimal("100") + instrument.accrued_interest
+            )
         )
         dirty_lot_value = dirty_unit_value * instrument.lot_size
         if dirty_lot_value <= 0:
@@ -429,6 +534,10 @@ class ExactTradeProposalBuilder:
             lots = requested_buy.units // instrument.lot_size
             if dirty_lot_value * lots > available_cash_rub:
                 raise TradeProposalError("free cash is insufficient for the requested quantity")
+        elif stock:
+            lots = sale_floor[0] // instrument.lot_size
+            if not 0 < lots * instrument.lot_size < holding(snapshot).available_quantity:
+                raise TradeProposalError("MTSS partial reduction exceeds unlocked stock")
         elif side is Side.SELL:
             position = _find_position(snapshot, instrument)
             if position.market_value_rub <= 0:
@@ -488,7 +597,13 @@ class ExactTradeProposalBuilder:
             instrument_uid=f"BCS:{instrument.primary_board}:{instrument.isin}",
             ticker=instrument.ticker,
             class_code=instrument.primary_board,
-            instrument_type=InstrumentType.BOND,
+            instrument_type=(
+                InstrumentType.STOCK
+                if stock
+                else InstrumentType.FUND
+                if fund
+                else InstrumentType.BOND
+            ),
             side=side,
             order_type=OrderType.LIMIT,
             lots=lots,
@@ -735,6 +850,10 @@ class CodexConfirmationGate:
                 raise ApprovalViolation("missing confirmation")
             normalized_message = validate_semantic_confirmation(user_message)
             _validate_semantic_scope(normalized_message, proposal)
+            if _COORDINATED_INSTRUCTION.fullmatch(normalized_message):
+                from invest_agent.trade_dialog import verify_direction_context
+
+                verify_direction_context(self._store, proposal, now)
             evidence = _confirmation_evidence_digest(user_message)
             mode = "CODEX_SEMANTIC"
         approval_expires = min(
@@ -791,6 +910,21 @@ def proposal_as_dict(proposal: ProposalBundle) -> dict[str, Any]:
 # Only a single trade clause is allowed. The complete message is checked for
 # vetoes first, and the original, unmodified text remains the receipt evidence.
 _ASSENT = r"(?:я )?(?:согласовываю|подтверждаю|одобряю)"
+# An explicit imperative may accompany an instruction to repair the interface.
+# Consume the entire sentence, never search it for an affirmative fragment.
+# Unrecognised objects, arbitrary comments, modified terms and additional
+# trade instructions must not be interpreted as a correction to the parser.
+_REPAIR = (
+    r"(?:исправь|поправь|правь|доработай|почини)"
+    r"(?: (?:код|интерфейс|парсер|подтверждение|ошибку))?"
+)
+_IMPERATIVE = r"(?:покупай|купи|закупай|закупи|докупай|докупи|продавай|продай)"
+_ADDRESS = r"(?:пожалуйста|уже|наконец-то|ты (?:уже )?(?:достал|утомил|задолбал|заебал)а?)"
+_COORDINATED_INSTRUCTION = re.compile(
+    rf"(?:(?:да|давай|пожалуйста)[, ]+)?"
+    rf"(?:{_REPAIR} и {_IMPERATIVE}|{_IMPERATIVE} и {_REPAIR})"
+    rf"(?:[, .!]+{_ADDRESS})?"
+)
 _ACTION = (
     r"(?:купи|покупай|покупаем|докупи|докупай|докупаем|закупи|закупай|закупаем|"
     r"продай|продавай|продаем|перевыставляй|давай (?:покупать|закупать|продавать))"
@@ -804,7 +938,7 @@ _TRADE_CLAUSE = re.compile(
     r"(?:предложенных )?заявок(?: на (?:покупку|продажу))?"
     r"|(?:покупку|закупку|продажу)(?: (?:всех )?(?:предложенных )?(?:бумаг|активов|позиций))?)"
     r"|делаешь закупку \(даю свое подтверждение\)?)"
-    rf"(?:[, .!]+(?:давай|{_ASSENT}))?"
+    rf"(?:[, .!]+(?:давай|{_ASSENT}|(?:(?:все|я) )?(?:ок|окей|ok)))?"
 )
 
 
@@ -826,6 +960,8 @@ def validate_semantic_confirmation(user_message: str) -> str:
         normalized,
     ):
         raise ApprovalViolation("text contradicts or qualifies the trade confirmation")
+    if _COORDINATED_INSTRUCTION.fullmatch(normalized.rstrip(".!")):
+        return normalized.rstrip(".!")
     # A separate request about confirmation wording is never itself an approval.
     clauses = [
         line
@@ -944,9 +1080,11 @@ def _validate_exact_issuer_limits(
     actions: tuple[tuple[str, Side, Decimal], ...],
     policy: ManagerPolicy,
     maximum_drawdown: Decimal,
+    *,
+    check_monitored: bool = False,
 ) -> None:
     buy_isins = {isin for isin, side, _ in actions if side is Side.BUY}
-    if not buy_isins:
+    if not buy_isins and not check_monitored:
         return
     by_isin = {item.isin: item for item in (*report.decisions, *report.new_bond_candidates)}
     checked_emitters = {by_isin[isin].emitter_id for isin in buy_isins}
@@ -1015,6 +1153,8 @@ def _align_price(price: Decimal, step: Decimal, side: Side) -> Decimal:
 
 
 def _find_position(snapshot: PortfolioSnapshot, instrument: BcsInstrument):
+    if instrument.is_mtss_moex:
+        return holding(snapshot)
     matches = [
         position
         for position in snapshot.positions

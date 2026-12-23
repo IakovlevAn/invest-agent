@@ -25,6 +25,8 @@ INSTRUMENTS_BY_ISINS_URL = (
 QUOTES_URL = "https://be.broker.ru/trade-api-market-data-connector/api/v1/quotes"
 ORDER_BOOK_URL = "https://be.broker.ru/trade-api-market-data-connector/api/v1/order-book"
 READ_ONLY_CLIENT_ID = "trade-api-read"
+LQDT_ISIN = "RU000A1014L8"
+MTSS_ISIN = "RU0007775219"
 
 
 class BcsApiError(RuntimeError):
@@ -115,6 +117,32 @@ class BcsInstrument:
             self.instrument_type == "BONDS"
             and self.trading_currency == "RUB"
             and self.settlement_currency == "RUB"
+        )
+
+    @property
+    def is_lqdt_moex(self) -> bool:
+        """Identify the exact fund contract independently of investor permissions."""
+        return (
+            self.isin == LQDT_ISIN
+            and self.ticker == "LQDT"
+            and self.primary_board == "TQBR"
+            and {b.exchange for b in self.boards if b.class_code == "TQBR"} == {"MOEX"}
+            and self.instrument_type == "ETF"
+            and self.trading_currency == "RUB"
+            and self.settlement_currency == "RUB"
+        )
+
+    @property
+    def is_mtss_moex(self) -> bool:
+        return (
+            self.isin == MTSS_ISIN
+            and self.ticker == "MTSS"
+            and self.primary_board == "TQBR"
+            and self.instrument_type == "STOCK"
+            and self.boards == (BcsBoard("TQBR", "MOEX"),)
+            and self.trading_currency == self.settlement_currency == "RUB"
+            and self.lot_size == 10
+            and self.minimum_step == Decimal("0.05")
         )
 
 
@@ -293,7 +321,11 @@ class BcsReadClient:
         for instrument in instruments:
             by_isin.setdefault(instrument.isin, []).append(instrument)
         return tuple(
-            min(by_isin[isin], key=self._instrument_preference)
+            self._resolve_mtss(by_isin[isin], response.status)
+            if isin == MTSS_ISIN
+            else self._resolve_lqdt(by_isin[isin], response.status)
+            if isin == LQDT_ISIN
+            else min(by_isin[isin], key=self._instrument_preference)
             for isin in normalized
             if isin in by_isin
         )
@@ -399,6 +431,27 @@ class BcsReadClient:
             raise BcsApiError(operation, 401)
 
     @staticmethod
+    def _resolve_mtss(records: list[BcsInstrument], status: int) -> BcsInstrument:
+        main = {item for item in records if item.primary_board == "TQBR"}
+        if len(main) != 1 or not next(iter(main)).is_mtss_moex:
+            raise BcsApiError("mtss-missing-or-conflicting-main-board", status)
+        return main.pop()
+
+    @staticmethod
+    def _resolve_lqdt(records: list[BcsInstrument], status: int) -> BcsInstrument:
+        # Pin the venue before inspecting eligibility. A less restricted listing
+        # on another board cannot substitute for the requested exchange contract.
+        matches = {
+            item for item in records if item.ticker == "LQDT" and item.primary_board == "TQBR"
+        }
+        if len(matches) != 1:
+            raise BcsApiError("instruments-by-isins-lqdt-missing-or-conflicting", status)
+        instrument = matches.pop()
+        if not instrument.is_lqdt_moex:
+            raise BcsApiError("instruments-by-isins-lqdt-invalid-contract", status)
+        return instrument
+
+    @staticmethod
     def _instrument_preference(instrument: BcsInstrument) -> tuple[Any, ...]:
         return (
             not instrument.is_ruble_bond,
@@ -454,6 +507,17 @@ class BcsReadClient:
         if isinstance(scale, bool) or not isinstance(scale, int) or scale < 0:
             raise BcsApiError(operation, status)
         primary_board = cls._required_text(payload, "primaryBoard", operation, status)
+        # BCS also publishes an odd-lot entry with the parent security's primaryBoard.
+        # The sole SMAL listing can never resolve as the standard TQBR contract.
+        if (
+            payload.get("isin") == MTSS_ISIN
+            and payload.get("ticker") == "MTSS"
+            and payload.get("instrumentType") == "STOCK"
+            and primary_board == "TQBR"
+            and boards == [BcsBoard("SMAL", "MOEX")]
+            and lot_size_decimal == 1
+        ):
+            primary_board = "SMAL"
         if primary_board not in {board.class_code for board in boards}:
             raise BcsApiError(operation, status)
         coupon_type = payload.get("couponTypeName")

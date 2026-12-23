@@ -5,10 +5,12 @@ import unittest
 import urllib.parse
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
+from itertools import permutations
 
 from invest_agent.brokers.bcs import (
     AUTH_URL,
     INSTRUMENTS_BY_ISINS_URL,
+    LQDT_ISIN,
     ORDER_BOOK_URL,
     PORTFOLIO_URL,
     QUOTES_URL,
@@ -126,6 +128,90 @@ class FlakyNetworkTransport(FakeTransport):
 
 def json_response(status: int, payload: object) -> HttpResponse:
     return HttpResponse(status=status, body=json.dumps(payload).encode("utf-8"))
+
+
+class LqdtCatalogTests(unittest.TestCase):
+    @staticmethod
+    def record(board="TQBR", exchange="MOEX", **changes):
+        return {
+            **catalog_record("RU000A1014L8"),
+            "ticker": "LQDT",
+            "displayName": "Ликвидность",
+            "instrumentType": "ETF",
+            "primaryBoard": board,
+            "boards": [{"classCode": board, "exchange": exchange}],
+            "faceValue": 0,
+            "accruedInt": 0,
+            "minimumStep": 0.0001,
+            "scale": 4,
+            **changes,
+        }
+
+    @staticmethod
+    def resolve(records, isins=(LQDT_ISIN,)):
+        transport = FakeTransport([json_response(200, records)])
+        client = BcsReadClient(transport=transport, now=lambda: NOW)
+        token = BcsAccessToken("test-access", NOW + timedelta(hours=1))
+        return client.fetch_instruments_by_isins(token, isins)
+
+    def test_selects_exact_moex_contract_in_every_catalog_order(self):
+        records = [self.record("SPBRU", "SPB"), self.record("BQMEA"), self.record()]
+        for ordering in permutations(records):
+            with self.subTest(order=[r["primaryBoard"] for r in ordering]):
+                fund, bond = self.resolve(
+                    [*ordering, catalog_record("RU000A10TEST")], (LQDT_ISIN, "RU000A10TEST")
+                )
+                self.assertTrue(fund.is_lqdt_moex)
+                self.assertFalse(fund.is_ruble_bond)
+                self.assertEqual(fund.primary_board, "TQBR")
+                self.assertEqual(fund.face_value, 0)
+                self.assertEqual(fund.accrued_interest, 0)
+                self.assertTrue(bond.is_ruble_bond)
+
+    def test_keeps_restrictions_on_the_exact_listing(self):
+        restricted = self.record(
+            isBlocked=True, isQualifiedOnly=True, availableForUnqualified=False
+        )
+        (fund,) = self.resolve([self.record("BQMEA"), restricted, self.record("SPBRU", "SPB")])
+        self.assertTrue(fund.is_lqdt_moex)
+        self.assertTrue(fund.is_blocked)
+        self.assertTrue(fund.is_qualified_only)
+        self.assertFalse(fund.available_for_unqualified)
+
+    def test_rejects_missing_or_mismatched_moex_contract(self):
+        for record in (
+            self.record("SPBRU", "SPB"),
+            self.record(ticker="OTHER"),
+            self.record(exchange="SPB"),
+            self.record(instrumentType="BONDS"),
+            self.record(tradingCurrency="USD"),
+            self.record(settlementCurrency="USD"),
+            self.record(
+                boards=[{"classCode": "TQBR", "exchange": exchange} for exchange in ("SPB", "MOEX")]
+            ),
+        ):
+            with self.subTest(record=record), self.assertRaisesRegex(BcsApiError, "lqdt"):
+                self.resolve([record, self.record("BQMEA")])
+
+    def test_rejects_conflicting_identical_keys_even_when_one_is_eligible(self):
+        for change in (
+            {"isBlocked": True},
+            {"availableForUnqualified": False},
+            {"lotSize": 10},
+            {"minimumStep": 0.01},
+            {"instrumentType": "BONDS"},
+            {"settlementCurrency": "USD"},
+        ):
+            for order in permutations([self.record(), self.record(**change)]):
+                with self.subTest(change=change), self.assertRaisesRegex(BcsApiError, "conflict"):
+                    self.resolve(order)
+        (fund,) = self.resolve([self.record(), self.record()])
+        self.assertTrue(fund.is_lqdt_moex)
+
+    def test_same_ticker_with_different_isin_is_not_lqdt(self):
+        other = "RU000A10TEST"
+        (fund,) = self.resolve([self.record(isin=other)], (other,))
+        self.assertFalse(fund.is_lqdt_moex)
 
 
 class BcsReadClientTests(unittest.TestCase):

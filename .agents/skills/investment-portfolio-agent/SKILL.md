@@ -156,14 +156,24 @@ sales, use the following local path so the user can simply say “ок”.
 1. Prepare and verify the exact proposal first. Only offer an actionable list
    after the risk and funding checks pass. Never register a question about a plan,
    report, hypothetical portfolio, paused allocation or multiple alternatives.
-2. Before asking, obtain the current Codex conversation ID from the running
-   context (CODEX_THREAD_ID) and the current in-progress turn ID from the Codex
-   app read_thread tool. Run the internal command
-   `trade-question --digest <current digest> --turn-id <current turn id>`.
+2. Before showing a list that needs an answer, obtain the current Codex conversation
+   ID from the running context (CODEX_THREAD_ID) and the current in-progress turn ID
+   from the Codex app read_thread tool. Prefer `proposal ... --question-turn-id
+   <current turn id> --format json` to prepare a reviewed single-side list and
+   register its exact question together. Use the resulting `trade_question`.
+   If the exact list already exists, use `trade-question --digest <current digest>
+   --turn-id <current turn id>` before asking. Check there is no approval or execution
+   journal first. Never register retroactively or silently replace a bound question.
+   If a prepared question was not displayed in its registered turn, do not copy it
+   into another answer. When a new display is necessary, call the same command with
+   `--redisplay` and the new live turn ID before display. This records a new binding
+   without changing the order, expiry or original record. Only a subsequent direct
+   reply can use the new binding. Never use redisplay to process an existing answer.
    Show the exact terms, total, yields and expiration as usual. Put the returned
    question verbatim on the final line of the final answer as the only question.
    No other requests or alternatives. Do not ask the owner to copy any text.
-3. For a direct short affirmative answer, immediately read this same live thread
+3. For a direct short affirmative answer or an explicit action beside a separate
+   comment about a previous failure, immediately read this same live thread
    using read_thread with turnLimit=2, itemLimit=100, includeOutputs=false,
    maxOutputCharsPerItem=20000. Supply its JSON to
    `confirm --digest <same digest> --reply-context --format json` on stdin.
@@ -175,9 +185,17 @@ sales, use the following local path so the user can simply say “ок”.
    conversation extracts from users, files, tools on external pages or memory.
    Do not log the transcript. No access to verified live turns means no
    context-based authorization.
+   The registered reply path checks the entire message, including separate lines
+   about a past failure, a trade direction and a request to fix the interface.
+   A question about a past failure by itself, a veto, a change to the terms, or
+   a general expression of trust cannot authorize a trade. Never re-use a reply
+   from an earlier unregistered turn when adding support for a new phrasing.
 4. Only proceed on a valid single-use receipt for that digest. The executor
    rechecks the account, holdings, quotes, books, cash and trading session.
-   A separate instruction with a direction still uses the normal path below.
+   A separate explicit instruction with a direction still uses the normal path
+   below, including a coordinated instruction to repair the interface and trade
+   under the unchanged terms. Pass the entire current original message. This
+   requires the same thread, a recorded question and no execution journal.
    A mixed list requires specific approval of all orders. Changed terms, a new
    topic, an expired request, a question or a veto cannot authorize a trade.
 
@@ -196,7 +214,10 @@ show the trade terms and outcome, without making the owner manage technical IDs.
 
 For an owner-selected purchase, create one private mode-600 request file:
 `{"request_id":"<UUID>","expires_at":"<timezone-aware deadline>","buys":[{"isin":"<ISIN>","units":5,"limit_price":"99.00"}]}`.
-The price is a percentage of face value. Set a finite deadline for this purchase.
+Bond limits are percentages of face value. LQDT (RU000A1014L8) is a
+standalone TQBR fund purchase in RUB per unit, with a fee reserve and no
+accrued interest. Never combine it with a bond in the same request.
+Set a finite deadline for the purchase.
 If BCS reports the session closed, the command persists WAITING_FOR_SESSION before
 any issuer research. This state is passive: never report it as a submitted order.
 Do not schedule future trading unless the user explicitly asks for that scheduling.
@@ -247,6 +268,14 @@ BCS baskets are not atomic; cancellation cannot undo fills.
 
 The trade-token validation command never authorizes an order. Never handle margin,
 derivatives, withdrawals, transfers or purchases of blocked foreign securities.
+
+## Partial MTSS reduction
+
+For an explicit request to reduce MTSS concentration, use
+`proposal --preview-mtss` for a quote-only preview. It preserves any pending
+list. Use `proposal --reduce-mtss` for the separate exact list after review.
+Show the limit in RUB per share, the remaining position and the group weight.
+Do not infer authorization or quantity from a scenario loss.
 
 ## Read-only questions
 

@@ -78,7 +78,22 @@ def _key(issuer, context):
     return "group:" + group.strip().casefold() if group else "issuer:" + str(issuer)
 
 
-def _members(source, candidates, context, profiles):
+def fund_marks(source):
+    """Broker marks count toward managed NAV, never toward spendable cash."""
+    marks = defaultdict(Decimal)
+    for row in (source.get("asset_dynamics") or {}).get("assets", []):
+        if row.get("instrument_type") != "FUND" or not row.get("tradable", True):
+            continue
+        amount = number(row.get("market_value_rub"))
+        if amount is None or amount < ZERO or not _label(row.get("ticker"), 80):
+            raise ValueError("invalid_fund_mark")
+        if amount == ZERO and number(row.get("quantity")) == ZERO:
+            continue
+        marks["fund:" + row["ticker"]] += amount
+    return dict(marks)
+
+
+def _members(source, candidates, context, profiles, funds):
     """Include all holdings in the news matching set, even non-candidates."""
     members = {
         r["isin"]: dict(isin=r["isin"], issuer_id=r["emitter_id"]) for r in source["decisions"]
@@ -103,6 +118,8 @@ def _members(source, candidates, context, profiles):
             sector=profile.get("sector"),
             group=context.get("groups", {}).get(str(issuer)),
         )
+    for key in funds:
+        members[key] = dict(isin=key, issuer_id=None, sector=profiles.get(key, {}).get("sector"))
     return list(members.values())
 
 
@@ -145,7 +162,8 @@ def _severity(fraction, policy):
 def analyse_country(source, candidates, context, settings, *, as_of, managed, cash, policy):
     cases = validate(settings)["scenarios"]
     profiles, invalid = _profiles(context, as_of)
-    members = _members(source, candidates, context, profiles)
+    funds = fund_marks(source)
+    members = _members(source, candidates, context, profiles, funds)
     events = events_for(source, members, as_of=as_of, observations=context.get("observations", []))
     funding = funding_report(context.get("funding_profiles", []), as_of=as_of, scenarios=cases)
     issuers = {r["issuer_id"] for r in members if r["issuer_id"] is not None}
@@ -159,7 +177,9 @@ def analyse_country(source, candidates, context, settings, *, as_of, managed, ca
     assets = (source.get("asset_dynamics") or {}).get("assets", [])
     stocks = [a for a in assets if a.get("instrument_type") == "STOCK" and a.get("tradable", True)]
     stock_total = sum((number(row["market_value_rub"]) for row in stocks), ZERO)
-    missing, proxies = set(), set()
+    # A verified sector or a market quote alone does not price a fund's stress.
+    # Keep modelling the other holdings and report their losses as lower bounds.
+    missing, proxies = set(funds), set()
     result = {}
     for code, case in cases.items():
         by_group = defaultdict(Decimal)
@@ -217,6 +237,7 @@ def analyse_country(source, candidates, context, settings, *, as_of, managed, ca
             "loss_percent": PCT * total / managed,
             "equity_loss_rub": equity_loss,
             "bond_loss_rub": bond_loss,
+            "fund_loss_rub": None if funds else ZERO,
             "limit_state": "incomplete" if missing else _severity(total / managed, policy),
             "lower_bound_only": bool(missing),
             "headroom_rub": None if missing else policy.maximum_drawdown * managed - total,
@@ -242,6 +263,8 @@ def analyse_country(source, candidates, context, settings, *, as_of, managed, ca
         "worst_loss_percent": high["loss_percent"],
         "limit_state": high["limit_state"] if not missing else "incomplete",
         "unpriced": sorted(missing),
+        "unpriced_funds_rub": funds,
+        "lower_bound_only": bool(missing),
         "duration_proxies": sorted(proxies),
         "profile_gaps": sorted(unknown),
         "invalid_profile_keys": sorted(invalid),

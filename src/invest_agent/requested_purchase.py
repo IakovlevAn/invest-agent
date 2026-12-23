@@ -16,12 +16,14 @@ from pathlib import Path
 from invest_agent.approval import validate_approval
 from invest_agent.audit import PortfolioAuditor
 from invest_agent.bond_report import BondPortfolioEnricher, EnrichedBondPosition
-from invest_agent.brokers.bcs import BcsApiError
+from invest_agent.brokers.bcs import LQDT_ISIN, BcsApiError
 from invest_agent.credit import CreditAnalysisPolicy, CreditPortfolioAnalyzer, SignalSeverity
 from invest_agent.domain import InstrumentType, Position, Side
+from invest_agent.liquidity_fund import FEE_RESERVE, lqdt_contract
 from invest_agent.manager import ManagerPolicy, NewBondManagerDecision, PortfolioManager
 from invest_agent.market.moex import MoexIssClient
 from invest_agent.order_book_analysis import summarize_order_book
+from invest_agent.order_review import render_order_review
 from invest_agent.policy import InvestmentPolicy
 from invest_agent.ratings.cbr import CbrRatingsClient
 from invest_agent.trade_proposal import (
@@ -316,10 +318,15 @@ def _build_requested_purchase(*, request, session, bcs, policy_file, store):
             exclusive=True,
         )
     snapshot = session.snapshot
+    fund_buy = any(b.isin == LQDT_ISIN for b in buys)
+    if fund_buy and (len(buys) != 1 or not snapshot.is_iis):
+        raise TradeProposalError("LQDT requires a separate exact IIS purchase")
     instruments = bcs.fetch_instruments_by_isins(session.access_token, tuple(x.isin for x in buys))
     by_isin = {item.isin: item for item in instruments}
-    if set(by_isin) != {item.isin for item in buys}:
+    if len(instruments) != len(buys) or set(by_isin) != {item.isin for item in buys}:
         raise TradeProposalError("BCS did not resolve every requested issue")
+    if fund_buy and not lqdt_contract(by_isin[LQDT_ISIN]):
+        raise TradeProposalError("LQDT is unavailable for this MOEX fund purchase")
     quotes = bcs.fetch_quotes(
         session.access_token, tuple((item.ticker, item.primary_board) for item in instruments)
     )
@@ -352,7 +359,7 @@ def _build_requested_purchase(*, request, session, bcs, policy_file, store):
     existing = {item.isin for item in report.decisions}
     records = []
     for buy in buys:
-        if buy.isin in existing:
+        if buy.isin in existing or buy.isin == LQDT_ISIN:
             continue
         instrument = by_isin[buy.isin]
         bond = moex.fetch_bond(buy.isin)
@@ -455,7 +462,7 @@ def _build_requested_purchase(*, request, session, bcs, policy_file, store):
         requested_buys=buys,
     )
     total = sum((item.estimated_cash_rub for item in proposal.orders), Decimal("0"))
-    fee_buffer = total * Decimal("0.001")  # Reserve estimate, not an asserted broker tariff.
+    fee_buffer = total * FEE_RESERVE  # Reserve estimate, not an asserted broker tariff.
     if total + fee_buffer > cash:
         raise TradeProposalError("cash does not cover purchases plus the 0.1% fee reserve")
     if datetime.now(UTC) >= request_expires:
@@ -521,4 +528,7 @@ def _build_requested_purchase(*, request, session, bcs, policy_file, store):
             "order_book_analysis": order_book_analysis,
         }
     )
+    if fund_buy:
+        payload["remaining_after_fee_reserve_rub"] = str(cash - total - fee_buffer)
+        payload["review_markdown"] = render_order_review(payload)
     return payload

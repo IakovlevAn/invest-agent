@@ -13,6 +13,22 @@ def render_order_review(payload: dict) -> str:
     orders = [item for item in payload.get("orders", []) if isinstance(item, dict)]
     if not orders:
         return "Список заявок пуст."
+    if len(orders) == 1 and orders[0].get("instrument_type") == "STOCK":
+        order = orders[0]
+        if order.get("side") != "SELL":
+            raise ValueError("unexpected equity order")
+        return (
+            f"Продажа {_text(order['ticker'])} · {_text(_isin(order))}\n"
+            f"{order['quantity_units']} шт. от {_format(_number(order['limit_price']))} ₽ "
+            f"за акцию. До комиссии — {_money(_cash(order, {}))}.\n"
+            "Доходность не рассчитана. Будущая цена и дивиденды неизвестны."
+        )
+    if (
+        len(orders) == 1
+        and orders[0].get("instrument_type") == "FUND"
+        and orders[0].get("side") == "BUY"
+    ):
+        return _fund_purchase(orders[0], payload)
     details = {
         item.get("isin"): item
         for item in payload.get("buy_bond_details", [])
@@ -108,6 +124,41 @@ def render_order_review(payload: dict) -> str:
     return "\n\n".join(sections)
 
 
+def _fund_purchase(order: dict, payload: dict) -> str:
+    """Fund limits are roubles per unit. The reported cash balance excludes fees."""
+    amount = _number(order.get("estimated_cash_rub"))
+    fee = _number(payload.get("estimated_fee_reserve_rub"))
+    balance = _number(payload.get("remaining_cash_rub"))
+    available = _number(payload.get("available_cash_rub"))
+    if balance is None and available is not None and amount is not None:
+        balance = available - amount
+    limit = _number(order.get("limit_price"))
+    price = f"лимит {_format(limit, places=4)} ₽ за пай" if limit is not None else "лимит не указан"
+    units = _format(_number(order.get("quantity_units")), places=0)
+    lines = [
+        f"**Покупка {_text(order.get('ticker') or 'фонда')} · {_text(_isin(order))}**",
+        f"{units} шт., {price}. Стоимость паёв — {_money(amount)}.",
+    ]
+    if fee is not None:
+        lines.append(f"Резерв на комиссию — {_money(fee)}.")
+        if amount is not None:
+            lines.append(f"Всего с резервом — {_money(amount + fee)}.")
+        if balance is not None:
+            lines.append(f"Остаток после резерва — {_money(balance - fee)}.")
+    else:
+        lines.append("Резерв на комиссию и остаток после неё не рассчитаны.")
+    estimate = _number(order.get("expected_yield_percent"))
+    basis = order.get("expected_yield_basis")
+    if estimate is None or not basis:
+        lines.append("Доходность не рассчитана, нет полной оценки по сценарию ставок.")
+    else:
+        lines.append(f"Ориентировочная доходность — {_format(estimate)}% годовых. {_text(basis)}")
+    observed = _market_time(order.get("quote_observed_at") or payload.get("observed_at"))
+    if observed:
+        lines.append(f"Котировка БКС от {observed}.")
+    return "\n".join(lines)
+
+
 def _number(value: object) -> Decimal | None:
     if value is None or isinstance(value, bool):
         return None
@@ -187,15 +238,17 @@ def _source(detail: dict, payload: dict) -> str:
         ),
         None,
     ) or payload.get("observed_at")
-    if observed:
-        try:
-            moment = datetime.fromisoformat(str(observed).replace("Z", "+00:00"))
-            observed = (
-                moment.astimezone(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y %H:%M МСК")
-                if moment.tzinfo is not None
-                else _text(observed)
-            )
-        except ValueError:
-            observed = _text(observed)
-    parts = [part for part in (source, observed) if part]
+    parts = [part for part in (source, _market_time(observed)) if part]
     return " Источник: " + ", ".join(parts) + "." if parts else ""
+
+
+def _market_time(observed: object) -> str:
+    if not observed:
+        return ""
+    try:
+        moment = datetime.fromisoformat(str(observed).replace("Z", "+00:00"))
+    except ValueError:
+        return _text(observed)
+    if moment.tzinfo is None:
+        return _text(observed)
+    return moment.astimezone(ZoneInfo("Europe/Moscow")).strftime("%d.%m.%Y %H:%M МСК")

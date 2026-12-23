@@ -11,7 +11,7 @@ from itertools import combinations, product
 from math import prod
 from pathlib import Path
 
-from .country_risk import analyse_country, basket_impacts, price_country_leg
+from .country_risk import analyse_country, basket_impacts, fund_marks, price_country_leg
 from .curve import rate_at
 from .forward_pricing import price_lot
 from .history import MOSCOW, number, timestamp
@@ -109,9 +109,10 @@ def _inventory(source, context):
         ),
         ZERO,
     )
+    funds = sum(fund_marks(source).values(), ZERO)
     if (
         abs(bonds - sum(positions.values())) > Decimal("0.01")
-        or abs(managed - bonds - cash - equity) > Decimal("0.01")
+        or abs(managed - bonds - cash - equity - funds) > Decimal("0.01")
         or abs(sum(losses.values()) - _amount(p["credit_stress_loss_rub"])) > Decimal("0.01")
     ):
         raise ValueError("inventory_mismatch")
@@ -120,6 +121,7 @@ def _inventory(source, context):
         cash=cash,
         bonds=bonds,
         equity=equity,
+        funds=funds,
         positions=positions,
         losses=losses,
         stress=sum(losses.values(), ZERO),
@@ -481,6 +483,7 @@ def compare_baskets(
         "country_risk": country,
         "events": events,
         "variants": {},
+        "fund_value_rub": state["funds"],
         "budget_rub": budget,
     }
     if curve is None:
@@ -528,6 +531,7 @@ def compare_baskets(
         },
         "baseline": {
             "cash_pnl_rub": ZERO,
+            "fund_value_rub": state["funds"],
             "one_year_ofz_proxy_rub": budget * benchmark,
             "credit_stress_rub": state["stress"],
             "credit_plus_equity_shock_rub": state["stress"] + state["equity"] * cfg["equity_shock"],
@@ -558,12 +562,14 @@ def compare_baskets(
         if incomplete:
             result["status"] = "conditional"
             result["blockers"].append(reason)
+    over_budget = country["worst_loss_percent"] > policy.maximum_drawdown * HUNDRED
+    if over_budget:
+        result["blockers"].append("COUNTRY_RISK_LIMIT")
     if country["unpriced"]:
         result.update(status="unavailable", reason="unpriced_country_risk")
         return result
-    if country["worst_loss_percent"] > policy.maximum_drawdown * HUNDRED:
+    if over_budget:
         result["status"] = "no_selection"
-        result["blockers"].append("COUNTRY_RISK_LIMIT")
         result["reason"] = "current_portfolio_over_scenario_budget"
         return result
     if not any(e["scope"] == "macro" and e["status"] == "verified" for e in events["evidence"]):

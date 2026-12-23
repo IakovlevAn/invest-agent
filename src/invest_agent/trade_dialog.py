@@ -15,13 +15,46 @@ import unicodedata
 from datetime import datetime
 
 from .approval import ApprovalViolation
-from .domain import OrderType, Side
+from .domain import InstrumentType, OrderType, Side
 
 _AFFIRMATIVE = re.compile(
-    r"(?:да|ок|ok|окей|okay|ага|хорошо|давай|согласен|согласна|согласовываю|"
+    r"(?:(?:я |все |всё |мне )?(?:ок|ok|окей|okay)|да|ага|хорошо|давай|"
+    r"согласен|согласна|согласовываю|"
     r"подтверждаю|одобряю|согласовано|всё верно|все верно)"
     r"(?:[, ]+(?:да|ок|ok|давай|подтверждаю|согласен|согласна|согласовываю))?[.!]*"
 )
+
+# A question about a past failure can accompany a separate, explicit instruction.
+# This grammar applies only after verifying the registered question and live turns.
+# Match the entire reply. A generic question, arbitrary prose or a veto cannot
+# become an instruction by searching for a positive substring.
+_BOUND_DIRECTION = re.compile(
+    r"(?:(?:а )?(?:почему|что|что-то|опять|снова) (?:снова |опять )?"
+    r"не (?:получилось|сработало|прошло)(?: лол)?[.!?]*\n)?"
+    r"(?:(?:ок|да|давай)[ ,.!]+)*"
+    r"(?P<verb>покупай|покупаем|закупай|докупай|купи|продай|продавай|продаем)"
+    r"(?:[ ,.!]+(?:все ок|я ок|ок|подтверждаю))?[.!]*"
+    r"(?:\n(?:и )?(?:доработай|исправь|поправь)(?: это| код| подтверждение| интерфейс)?"
+    r"(?:,? чтобы (?:такого|этого) (?:больше )?не было)?[.!]*)?"
+)
+
+
+def _check_bound_answer(text, proposal):
+    _require(len(text) <= 500)
+    normalized = unicodedata.normalize("NFKC", text).casefold().replace("ё", "е")
+    normalized = "\n".join(
+        " ".join(line.split()) for line in normalized.splitlines() if line.strip()
+    )
+    # Only nonverbal smile punctuation at message boundaries. Never skip words.
+    normalized = normalized.strip(") \n")
+    if _AFFIRMATIVE.fullmatch(normalized) or re.fullmatch(
+        r"(?:да|ок|хорошо)[, ]+делай(?:[, ]+конечно)?[.!]*", normalized
+    ):
+        return
+    match = _BOUND_DIRECTION.fullmatch(normalized)
+    _require(match is not None)
+    side = Side.SELL if match["verb"].startswith("прод") else Side.BUY
+    _require(all(order.side is side for order in proposal.orders))
 
 
 def _require(ok):
@@ -53,15 +86,50 @@ def question_for(proposal):
         _require(re.fullmatch(r"[A-Z0-9]{12}", isin))
         limit = format(order.limit_price, "f").replace(".", ",")
         bound = "до" if buy else "от"
-        lines.append(f"{isin} ({order.quantity_units} шт. {bound} {limit}%)")
+        if order.instrument_type is InstrumentType.FUND:
+            whole, _, fraction = limit.partition(",")
+            limit = f"{whole},{fraction.ljust(4, '0')} ₽ за пай"
+        elif order.instrument_type is InstrumentType.STOCK:
+            limit += " ₽ за акцию"
+        else:
+            limit += "%"
+        lines.append(f"{isin} ({order.quantity_units} шт. {bound} {limit})")
     return ("Покупаем " if buy else "Продаём ") + " и ".join(lines) + "?"
 
 
-def register_question(store, proposal, *, turn_id, now):
+def _latest_binding(store, proposal, now):
+    """Follow append-only redisplays. Never fall back to an older answer on error."""
+    digest = proposal.digest
+    thread = _thread()
+    expected = _hash(question_for(proposal))
+    path = store.root / "questions" / f"{digest}.json"
+    turns = set()
+    previous = None
+    issued = None
+    while True:
+        _require(path.is_file() and not path.is_symlink())
+        record = json.loads(path.read_text(encoding="utf-8"))
+        _require(record["proposal"] == digest and record["thread"] == thread)
+        _require(record["question_hash"] == expected and record.get("previous") == previous)
+        _require(record["turn"] not in turns)
+        turns.add(record["turn"])
+        stamp = datetime.fromisoformat(record["issued"])
+        _require(proposal.created_at <= stamp <= now < proposal.expires_at)
+        _require(issued is None or stamp > issued)
+        issued = stamp
+        previous = _hash(record)
+        path = store.root / "questions" / f"{digest}.{previous}.next.json"
+        _require(not path.is_symlink())
+        if not path.exists():
+            return record, turns, path
+
+
+def register_question(store, proposal, *, turn_id, now, redisplay=False):
     """Call before displaying a single actionable choice, never after the reply."""
     _require(isinstance(turn_id, str) and turn_id.strip() and len(turn_id) <= 128)
     _require(proposal.created_at <= now < proposal.expires_at)
     _require(store.active_unapproved_digests(now=now) == (proposal.digest,))
+    _require(not (store.root / "executions" / f"{proposal.digest}.json").exists())
     question = question_for(proposal)
     path = store.root / "questions" / f"{proposal.digest}.json"
     binding = {
@@ -70,19 +138,39 @@ def register_question(store, proposal, *, turn_id, now):
         "turn": turn_id,
         "question_hash": _hash(question),
     }
+    _require(not path.is_symlink())
     if path.exists():
-        recorded = json.loads(path.read_text(encoding="utf-8"))
-        _require(all(recorded.get(k) == v for k, v in binding.items()))
+        recorded, turns, successor = _latest_binding(store, proposal, now)
+        if recorded["turn"] != turn_id:
+            _require(redisplay and turn_id not in turns)
+            _require(now > datetime.fromisoformat(recorded["issued"]))
+            # Exclusive creation also rejects two competing successors.
+            store._atomic_json(
+                successor,
+                {**binding, "issued": now.isoformat(), "previous": _hash(recorded)},
+                exclusive=True,
+            )
     else:
+        _require(not redisplay)
         store._atomic_json(path, {**binding, "issued": now.isoformat()}, exclusive=True)
+    _require(_latest_binding(store, proposal, now)[0]["turn"] == turn_id)
     return question
+
+
+def verify_direction_context(store, proposal, now):
+    """Require known terms in the same chat for a separate compound command.
+
+    This is not a short reply: the message must independently give the direction.
+    The saved binding is read only and cannot be moved to a different turn.
+    """
+    _require(not (store.root / "executions" / f"{proposal.digest}.json").exists())
+    _latest_binding(store, proposal, now)
 
 
 def _extract_reply(store, proposal, context, now):
     thread = _thread()
-    path = store.root / "questions" / f"{proposal.digest}.json"
-    _require(path.is_file() and not path.is_symlink())
-    binding = json.loads(path.read_text(encoding="utf-8"))
+    _require(not (store.root / "executions" / f"{proposal.digest}.json").exists())
+    binding, _, _ = _latest_binding(store, proposal, now)
     _require(binding["thread"] == thread == context["thread"]["id"])
     _require(binding["proposal"] == proposal.digest)
     current, previous = context["turns"]
@@ -118,8 +206,7 @@ def _extract_reply(store, proposal, context, now):
     (part,) = reply["content"]
     _require(part["type"] == "text" and isinstance(part["text"], str))
     original = part["text"]
-    normalized = unicodedata.normalize("NFKC", original).casefold().strip()
-    _require(len(original) <= 100 and _AFFIRMATIVE.fullmatch(normalized))
+    _check_bound_answer(original, proposal)
     evidence = {
         "binding": binding,
         "question_id": final["id"],

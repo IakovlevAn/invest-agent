@@ -163,9 +163,40 @@ class DailyCaptureTests(unittest.TestCase):
         with patch("invest_agent.daily_capture._write", side_effect=OSError("disk full")):
             result = capture_daily(self.root)
         self.assertEqual(result["status"], "failed")
-        self.assertEqual(result["exit_code"], 0)
+        self.assertIsNone(result["exit_code"])
         self.assertEqual(result["error_type"], "CaptureStorageError")
         self.assertFalse(Path(result["directory"]).exists())
+        self.assertEqual(capture_daily(self.root)["status"], "already_started")
+        self.run.assert_not_called()
+
+    def test_interrupted_metadata_publish_preserves_collecting_claim(self):
+        with patch("invest_agent.daily_capture._replace", side_effect=OSError("disk full")):
+            result = capture_daily(self.root)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(result["error_type"], "CaptureStorageError")
+        pending = self.root / "captures" / ".2026-12-20.pending"
+        self.assertEqual(
+            {path.name for path in pending.iterdir()}, {"recommendation.json", "run.json"}
+        )
+        claim = json.loads((pending / "run.json").read_bytes())
+        self.assertEqual(claim["status"], "collecting")
+        self.assertEqual(capture_daily(self.root)["status"], "already_started")
+        self.run.assert_called_once()
+
+    def test_abrupt_controller_interruption_preserves_redacted_claim(self):
+        self.run.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            capture_daily(self.root)
+        pending = self.root / "captures" / ".2026-12-20.pending"
+        self.assertEqual({path.name for path in pending.iterdir()}, {"run.json"})
+        claim = json.loads((pending / "run.json").read_bytes())
+        self.assertEqual(claim["status"], "collecting")
+        self.assertIsNone(claim["exit_code"])
+        self.assertFalse(claim["history_report_run"])
+        self.assertEqual(
+            claim["files"]["run"], str(self.root / "captures" / "2026-12-20" / "run.json")
+        )
         self.assertEqual(capture_daily(self.root)["status"], "already_started")
         self.run.assert_called_once()
 
