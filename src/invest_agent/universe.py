@@ -23,6 +23,7 @@ from invest_agent.credit import (
     RatingBand,
     RatingsClient,
     SignalSeverity,
+    rating_events,
 )
 from invest_agent.domain import InstrumentType, PortfolioSnapshot, Position
 from invest_agent.market.moex import (
@@ -132,6 +133,7 @@ class BondUniverseCandidate:
     moex_market_url: str
     list_level: int = 2
     observation: MoexBondSnapshot | None = None
+    rating_history: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -365,6 +367,10 @@ class BondCandidateScreener:
                     moex_market_url=market.source_url,
                     list_level=record.moex.facts.list_level,
                     observation=record.moex,
+                    rating_history=tuple(
+                        ev.as_dict(fetched_at.date())
+                        for ev in rating_events(passport.ratings, fetched_at.date())
+                    ),
                 )
             )
         candidates.sort(key=lambda item: (-item.ranking_score, item.ticker))

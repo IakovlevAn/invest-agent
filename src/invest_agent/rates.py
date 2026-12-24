@@ -12,7 +12,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from invest_agent.bond_report import BondMarketReport, EnrichedBondPosition
+from invest_agent.bond_report import BondMarketReport, EnrichedBondPosition, is_floater
 from invest_agent.http import HttpTransport, UrllibTransport
 
 CBR_KEY_RATE_URL = "https://www.cbr.ru/hd_base/KeyRate/"
@@ -240,7 +240,7 @@ class BondRateModel:
         facts = position.moex.facts
         market = position.moex.market
         duration = None if market is None else market.duration_days
-        if _is_floater(facts.bond_type):
+        if is_floater(facts):
             return self._floater(position, observation, duration)
         if duration is None or duration < self._policy.long_duration_threshold_days:
             return None
@@ -383,10 +383,6 @@ class _TableCellParser(HTMLParser):
             self.cells.append(text)
             self._inside_cell = False
             self._parts = []
-
-
-def _is_floater(value: str | None) -> bool:
-    return value is not None and "флоат" in value.casefold()
 
 
 def is_key_rate_benchmark(value: str | None) -> bool:

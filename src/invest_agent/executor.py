@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from invest_agent.approval import ApprovalViolation, validate_approval
-from invest_agent.brokers.bcs import BcsAccessToken, BcsApiError, BcsReadClient
+from invest_agent.brokers.bcs import LQDT_ISIN, BcsAccessToken, BcsApiError, BcsReadClient
 from invest_agent.brokers.bcs_trade import (
     BcsOrderNotFound,
     BcsOrderState,
@@ -29,8 +29,16 @@ from invest_agent.domain import (
     Side,
     holdings_digest,
 )
+from invest_agent.liquidity_fund import FEE_RESERVE, fund_exposure, lqdt_contract, lqdt_market
 from invest_agent.local_state import state_lock
 from invest_agent.market_observation import validate_market_observation
+from invest_agent.mtss_reduction import (
+    MtssSettlementReader,
+    holding,
+    reduction,
+    valid_market,
+    valid_order,
+)
 from invest_agent.policy import InvestmentPolicy
 from invest_agent.portfolio import BcsPortfolioNormalizer
 from invest_agent.secrets import RefreshTokenStore
@@ -270,7 +278,8 @@ class ExactPackageExecutor:
             raise ExecutionViolation("possible prior submission; reconcile before any action")
 
         try:
-            snapshot, cash_by_term, read_access = self._refresh_read_session()
+            stock = any(x.instrument_type is InstrumentType.STOCK for x in proposal.orders)
+            snapshot, cash_by_term, read_access = self._refresh_read_session(stock=stock)
             observations = self._preflight(proposal, snapshot, cash_by_term, read_access)
             validate_approval(proposal, receipt.approval, now=self._now())
             journal["state"] = "PREFLIGHT_PASSED"
@@ -355,12 +364,14 @@ class ExactPackageExecutor:
 
     def _refresh_read_session(
         self,
+        *,
+        stock=False,
     ) -> tuple[PortfolioSnapshot, dict[str, Decimal], BcsAccessToken]:
         pair = self._read_client.exchange_read_only_refresh_token(self._read_token_store.get())
         self._read_token_store.set(pair.refresh_token)
         raw = self._read_client.fetch_raw_portfolio(pair.access_token)
         return (
-            self._normalizer.normalize(raw, is_iis=True),
+            (MtssSettlementReader() if stock else self._normalizer).normalize(raw, is_iis=True),
             self._normalizer.cash_by_settlement_term(raw),
             pair.access_token,
         )
@@ -402,6 +413,36 @@ class ExactPackageExecutor:
             raise ExecutionViolation("proposal expired before execution preflight")
         if not proposal.account_ref or proposal.account_ref != snapshot.account_ref:
             raise ExecutionViolation("approved account missing or changed")
+        if any(o.instrument_type is InstrumentType.STOCK for o in proposal.orders):
+            if (
+                len(proposal.orders) != 1
+                or not valid_order(proposal.orders[0])
+                or proposal.issuer_cap is None
+                or not snapshot.is_iis
+            ):
+                raise ExecutionViolation("invalid stock reduction")
+            sale = proposal.orders[0]
+            try:
+                units, _, _ = reduction(
+                    snapshot,
+                    proposal.risk_inputs,
+                    sale.limit_price,
+                    self._investment_policy.position_concentration_warning_share,
+                )
+            except ValueError as exc:
+                raise ExecutionViolation("stock reduction needs fresh review") from exc
+            if sale.quantity_units != units:
+                raise ExecutionViolation("stock reduction size has changed")
+        if any(o.instrument_type is InstrumentType.FUND for o in proposal.orders) and (
+            len(proposal.orders) != 1
+            or not snapshot.is_iis
+            or proposal.issuer_cap is None
+            or proposal.orders[0].side is not Side.BUY
+            or _order_isin(proposal.orders[0]) != LQDT_ISIN
+            or proposal.orders[0].reference_price is None
+            or proposal.orders[0].broker_eligibility_check_required
+        ):
+            raise ExecutionViolation("invalid standalone LQDT contract")
         if proposal.holdings_digest != holdings_digest(
             snapshot, reprice=proposal.issuer_cap is not None
         ):
@@ -411,14 +452,14 @@ class ExactPackageExecutor:
         isins = tuple(_order_isin(order) for order in proposal.orders)
         instruments = self._read_client.fetch_instruments_by_isins(access_token, isins)
         by_isin = {instrument.isin: instrument for instrument in instruments}
-        if len(by_isin) != len(isins):
+        if len(instruments) != len(isins) or len(by_isin) != len(isins):
             raise ExecutionViolation("BCS catalogue did not resolve every approved instrument")
         quotes = self._read_client.fetch_quotes(
             access_token,
             tuple((order.ticker, order.class_code) for order in proposal.orders),
         )
         by_pair = {(quote.ticker, quote.class_code): quote for quote in quotes}
-        if len(by_pair) != len(proposal.orders):
+        if len(quotes) != len(proposal.orders) or len(by_pair) != len(proposal.orders):
             raise ExecutionViolation("BCS did not return every approved live quote")
 
         current_buy_cash = Decimal("0")
@@ -432,10 +473,22 @@ class ExactPackageExecutor:
             instrument = by_isin.get(isin)
             if instrument is None:
                 raise ExecutionViolation("approved instrument is unavailable in BCS")
+            fund = order.instrument_type is InstrumentType.FUND
+            if order.instrument_type is InstrumentType.STOCK:
+                if not instrument.is_mtss_moex:
+                    raise ExecutionViolation("current MTSS instrument contract changed")
+            elif fund:
+                if not lqdt_contract(instrument):
+                    raise ExecutionViolation("current MOEX LQDT contract changed")
+            elif (
+                order.instrument_type is not InstrumentType.BOND
+                or isin == LQDT_ISIN
+                or not instrument.is_ruble_bond
+            ):
+                raise ExecutionViolation("current BCS instrument contract changed")
             if (
                 instrument.ticker != order.ticker
                 or instrument.primary_board != order.class_code
-                or not instrument.is_ruble_bond
                 or instrument.is_blocked
                 or instrument.lot_size != order.lot_size
                 or instrument.minimum_step != order.price_step
@@ -450,12 +503,19 @@ class ExactPackageExecutor:
             ):
                 raise ExecutionViolation("approved bond is not available to this investor")
             if order.side is Side.BUY:
-                cost = (
-                    instrument.face_value * order.limit_price / Decimal("100")
-                    + instrument.accrued_interest
-                ) * order.quantity_units
+                unit_cost = (
+                    order.limit_price
+                    if fund
+                    else (
+                        instrument.face_value * order.limit_price / Decimal("100")
+                        + instrument.accrued_interest
+                    )
+                )
+                cost = unit_cost * order.quantity_units
                 if cost != order.estimated_cash_rub:
-                    raise ExecutionViolation("approved dirty cost changed")
+                    raise ExecutionViolation(
+                        "approved fund cost changed" if fund else "approved dirty cost changed"
+                    )
                 current_buy_cash += cost
             if order.side is Side.SELL:
                 matches = [
@@ -481,6 +541,12 @@ class ExactPackageExecutor:
             )
             if (book.ticker, book.class_code) != (order.ticker, order.class_code):
                 raise ExecutionViolation("BCS order book does not match the approved order")
+            if fund and not lqdt_market(quote, book, order.price_step):
+                raise ExecutionViolation("LQDT quote and book must agree")
+            if order.instrument_type is InstrumentType.STOCK and not valid_market(
+                instrument, quote, book
+            ):
+                raise ExecutionViolation("MTSS quote and book must agree")
             market_observations.extend((quote, book))
             if order.reference_price is not None:
                 # Compare like sides, never a deliberately passive owner limit.
@@ -533,7 +599,7 @@ class ExactPackageExecutor:
             raise ExecutionViolation(
                 f"BCS portfolio has no cash for settlement term {settlement_term}"
             )
-        if current_buy_cash * Decimal("1.001") > available_cash:
+        if current_buy_cash * (1 + FEE_RESERVE) > available_cash:
             raise ExecutionViolation("current free cash is below the approved order-list estimate")
         return market_observations
 
@@ -695,8 +761,22 @@ def _check_repriced_risk(proposal, snapshot, maximum_drawdown):
             values[isin] = position.market_value_rub
             quantities[isin] = position.quantity
     bought = set()
+    fund_bound = Decimal(0)
     for order in proposal.orders:
         isin = _order_isin(order)
+        if order.instrument_type is InstrumentType.STOCK:
+            if not valid_order(order) or len(proposal.orders) != 1:
+                raise ExecutionViolation("unexpected equity order in risk check")
+            p = holding(snapshot)
+            managed += order.estimated_cash_rub * (1 - FEE_RESERVE)
+            managed -= p.market_value_rub * order.quantity_units / p.quantity
+            continue
+        if order.instrument_type is InstrumentType.FUND:
+            if isin != LQDT_ISIN or order.side is not Side.BUY or len(proposal.orders) != 1:
+                raise ExecutionViolation("unexpected fund order in fresh risk check")
+            fund_bound = fund_exposure(snapshot) + order.estimated_cash_rub
+            managed -= order.estimated_cash_rub * FEE_RESERVE
+            continue
         if isin not in risk:
             raise ExecutionViolation("missing credit assumption for order")
         if order.side is Side.BUY:
@@ -713,9 +793,9 @@ def _check_repriced_risk(proposal, snapshot, maximum_drawdown):
         issuer, loss = risk[isin]
         totals[issuer] = totals.get(issuer, Decimal(0)) + value
         losses[issuer] = losses.get(issuer, Decimal(0)) + value * loss
-    if managed <= 0 or sum(losses.values()) > managed * maximum_drawdown:
+    if managed <= 0 or sum(losses.values()) + fund_bound > managed * maximum_drawdown:
         raise ExecutionViolation("fresh portfolio exceeds credit stress budget")
-    if bought:
+    if bought or fund_bound:
         cap = sum(totals.values()) * proposal.issuer_cap
         monitored = {issuer for _, _, issuer, _, flag in proposal.risk_inputs if flag}
         for issuer in bought | monitored:

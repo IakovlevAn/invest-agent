@@ -11,8 +11,8 @@ horizon_min_years = 5
 horizon_max_years = 10
 current_target_annual_return = 0.18
 target_is_guarantee = false
-primary_benchmark = "Russian bank deposit rate indicator; exact series to be fixed in data phase"
-secondary_benchmark = "Relevant Russian bond total-return index; exact index to be fixed in data phase"
+primary_benchmark = "CBR ten largest banks RUB deposit maximum rate, latest published ten-day reading at entry"
+secondary_benchmark = "MOEX RUCBITR corporate bond total return, bond sleeve only"
 
 [portfolio]
 primary_asset_class = "BOND"
@@ -88,6 +88,20 @@ horizon_months = 12
 long_duration_threshold_days = 730
 corporate_rate_pass_through = 0.75
 
+# Read-only research assumptions. No effect on the execution mandate.
+[basket_research]
+horizon_days = 365
+fee_per_side = 0.001
+yield_rise_pp = 2.0
+yield_fall_pp = -2.0
+spread_widening_pp = 3.0
+event_stress_pp = 1.0
+equity_shock = 0.20
+# Diagnostic scenario only, never a calibrated recovery or an allocation weight.
+recovery_at_horizon = 0.40
+balanced_excess_fraction = 0.75
+comparison_limit = 150000
+
 [[rate_model.scenarios]]
 code = "FAST_EASING"
 label = "Быстрое снижение ставки"
@@ -162,3 +176,69 @@ protection_five_sessions = -7.0
 exit_from_base = -10.0
 max_quote_age_seconds = 60
 max_history_age_days = 5
+
+# Hypothetical changes from prevailing marks. No odds or price targets.
+# Spreads are changes in percentage points of required annual yield by rating band.
+[country_risk]
+credit_multipliers = { HIGHEST = 0.5, HIGH = 1.0, STRONG = 1.5, ADEQUATE = 2.0, SPECULATIVE = 2.5, HIGH_RISK = 3.0, VERY_HIGH_RISK = 3.5, DEFAULT = 4.0 }
+liquid_days = [1, 5, 20]
+
+[country_risk.scenarios.prolonged_war]
+label = "Затяжная война, давление цен и дорогой кредит"
+channels = ["war", "inflation", "key_rate", "fiscal", "refinancing", "imports"]
+rates_short_pp = 1.5
+rates_long_pp = 1.0
+credit_pp = 0.75
+exposed_extra_pp = 0.5
+equity_loss = 0.12
+exposed_equity_extra = 0.02
+fx_depreciation = 0.10
+refinancing_cut = 0.25
+collection_delay_days = 7
+bid_depth_left = 0.50
+settlement_delay_sessions = 0
+
+[country_risk.scenarios.escalation]
+label = "Эскалация войны, ужесточение санкций и перебои внешней торговли"
+channels = ["war", "sanctions", "payments", "fx", "imports", "exports", "logistics", "commodity", "refinancing"]
+rates_short_pp = 4.0
+rates_long_pp = 3.0
+credit_pp = 2.5
+exposed_extra_pp = 1.5
+equity_loss = 0.30
+exposed_equity_extra = 0.03
+fx_depreciation = 0.25
+refinancing_cut = 0.60
+collection_delay_days = 30
+bid_depth_left = 0.20
+settlement_delay_sessions = 2
+
+[country_risk.scenarios.settlement_freeze]
+label = "Нарушение расчётов и временная недоступность торгов"
+channels = ["payments", "sanctions", "logistics", "refinancing"]
+rates_short_pp = 2.0
+rates_long_pp = 1.5
+credit_pp = 1.5
+exposed_extra_pp = 1.0
+equity_loss = 0.18
+exposed_equity_extra = 0.03
+fx_depreciation = 0.20
+refinancing_cut = 1.0
+collection_delay_days = 45
+bid_depth_left = 0.0
+settlement_delay_sessions = 5
+
+[country_risk.scenarios.recession]
+label = "Спад спроса и падение сырьевой выручки при снижении ставок"
+channels = ["commodity", "demand", "exports", "refinancing", "fiscal"]
+rates_short_pp = -2.0
+rates_long_pp = -1.0
+credit_pp = 3.5
+exposed_extra_pp = 1.0
+equity_loss = 0.22
+exposed_equity_extra = 0.03
+fx_depreciation = 0.10
+refinancing_cut = 0.50
+collection_delay_days = 20
+bid_depth_left = 0.40
+settlement_delay_sessions = 0

@@ -35,6 +35,18 @@ def _write(path: Path, content: bytes) -> None:
         os.fsync(stream.fileno())
 
 
+def _replace(path: Path, content: bytes) -> None:
+    """Atomically replace private metadata while preserving the previous record."""
+    temporary = path.with_name(f".{path.name}.tmp")
+    _write(temporary, content)
+    os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def _private_bytes(path: Path) -> bytes:
     fd = os.open(path, os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY)
     with os.fdopen(fd, "rb") as stream:
@@ -171,6 +183,13 @@ def capture_daily(history_root: Path | None = None) -> dict:
         if final.exists() or final.is_symlink():
             stage.rmdir()
             return {**result, "status": "already_started"}
+        result["files"]["run"] = str(final / "run.json")
+        # Persist the claim before any network work. If the controller is killed,
+        # the date remains non-repeatable and the interrupted run is still auditable.
+        collecting = encoded({**result, "status": "collecting"})
+        _write(stage / "run.json", collecting)
+        if _private_bytes(stage / "run.json") != collecting:
+            raise OSError("Capture claim readback mismatch")
         raw = _collect(start, result)
         if raw is not None:
             path = stage / "recommendation.json"
@@ -179,9 +198,8 @@ def capture_daily(history_root: Path | None = None) -> dict:
                 raise OSError("Capture readback mismatch")
             result["files"]["recommendation"] = str(final / path.name)
             result["status"] = "captured"
-        result["files"]["run"] = str(final / "run.json")
         metadata = encoded(result)
-        _write(stage / "run.json", metadata)
+        _replace(stage / "run.json", metadata)
         if _private_bytes(stage / "run.json") != metadata:
             raise OSError("Capture metadata readback mismatch")
         stage.rename(final)

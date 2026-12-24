@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import UTC, datetime, timedelta
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from test_requested_purchase import saved_request
 
 from invest_agent.cli import (
     PROJECT_ROOT,
@@ -20,11 +25,47 @@ from invest_agent.cli import (
     main,
 )
 from invest_agent.domain import Side
+from invest_agent.executor import LocalExecutionStore
 from invest_agent.secrets import SecretStoreError
-from invest_agent.trade_proposal import TradeProposalError
+from invest_agent.trade_proposal import CodexConfirmationGate, TradeProposalError
 
 
 class LocalEnvTests(unittest.TestCase):
+    def test_existing_purchase_status_needs_neither_credentials_nor_another_confirmation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            now = datetime.now(UTC)
+            path, store, package = saved_request(directory, now=now)
+            receipt = CodexConfirmationGate(
+                store=store,
+                approval_ttl_seconds=600,
+                now=lambda: now,
+            ).confirm_semantic(proposal_digest=package.digest, user_message="Покупаем")
+            with (
+                patch("invest_agent.cli.TRADE_GATE_ROOT", store.root),
+                patch("invest_agent.cli._token_file_from_local_env") as token,
+                patch("invest_agent.cli.BcsReadClient") as broker,
+                patch("invest_agent.cli._package_executor") as executor,
+            ):
+                for expected in (receipt.state, "RECONCILIATION_REQUIRED"):
+                    stream = StringIO()
+                    with redirect_stdout(stream):
+                        code = main(["proposal", "--orders-file", str(path), "--format", "json"])
+                    self.assertEqual(code, 0)
+                    result = json.loads(stream.getvalue())
+                    self.assertEqual(result["state"], expected)
+                    self.assertTrue(result["approval_already_recorded"])
+                    self.assertTrue(result["existing_request"])
+                    self.assertNotIn("confirmation_examples", result)
+                    if expected == receipt.state:
+                        executions = LocalExecutionStore(store.root / "executions")
+                        journal = executions.claim(package, receipt, now=now)
+                        journal["state"] = "FAILED_PARTIAL"
+                        journal["orders"][0]["state"] = "UNKNOWN_AT_BROKER"
+                        executions.save(journal)
+                token.assert_not_called()
+                broker.assert_not_called()
+                executor.assert_not_called()
+
     def test_daily_recommendation_includes_channels_without_blocking_broker_facts(self):
         with patch(
             "invest_agent.channel_watch.poll_channels",

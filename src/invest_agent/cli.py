@@ -20,7 +20,7 @@ from invest_agent.bond_report import (
     render_bond_report_text,
 )
 from invest_agent.broker_checks import BcsTradeVerifier
-from invest_agent.brokers.bcs import BcsApiError, BcsReadClient
+from invest_agent.brokers.bcs import MTSS_ISIN, BcsApiError, BcsReadClient
 from invest_agent.brokers.bcs_trade import BcsTradeClient
 from invest_agent.credit import (
     CreditAnalysisPolicy,
@@ -54,6 +54,7 @@ from invest_agent.manager import (
     render_manager_report_text,
 )
 from invest_agent.market.moex import MoexIssClient
+from invest_agent.mtss_reduction import MtssSettlementReader, holding, reduction
 from invest_agent.policy import InvestmentPolicy, PolicyViolation
 from invest_agent.portfolio import (
     BcsPortfolioNormalizer,
@@ -169,8 +170,28 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Private owner-selected request: request_id and exact ISIN/unit/limit buys",
     )
+    proposal.add_argument(
+        "--question-turn-id",
+        help="Bind a pending single-side proposal to the current Codex turn before display",
+    )
     proposal.add_argument("--isin", help="Exact ISIN from the manager report")
+    proposal.add_argument(
+        "--preview-mtss",
+        action="store_true",
+        help="Reprice MTSS without replacing or approving a saved list",
+    )
+    proposal.add_argument(
+        "--reduce-mtss",
+        action="store_true",
+        help="Prepare a separate partial MTSS sale toward the group concentration threshold",
+    )
     proposal.add_argument("--side", choices=("BUY", "SELL"))
+    proposal.add_argument(
+        "--sale-floor",
+        action="append",
+        metavar="ISIN:UNITS:MIN_PRICE",
+        help="Keep exact sale terms for all matching manager reductions",
+    )
     proposal.add_argument(
         "--recommended-buys",
         action="store_true",
@@ -199,6 +220,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exclude a stale or otherwise non-actionable buy ISIN before cash allocation",
     )
 
+    question = commands.add_parser(
+        "trade-question", help="Bind a direct trade question to the current Codex turn"
+    )
+    question.add_argument("--digest", required=True)
+    question.add_argument("--turn-id", required=True)
+    question.add_argument(
+        "--redisplay",
+        action="store_true",
+        help="Register the same unapproved terms before showing them again in a new turn",
+    )
+
     confirm = commands.add_parser(
         "confirm",
         help="Record an explicit semantic Codex confirmation without sending an order",
@@ -207,6 +239,11 @@ def build_parser() -> argparse.ArgumentParser:
     confirmation_input = confirm.add_mutually_exclusive_group(required=True)
     confirmation_input.add_argument("--user-confirmation")
     confirmation_input.add_argument("--confirmation-file", type=Path)
+    confirmation_input.add_argument(
+        "--reply-context",
+        action="store_true",
+        help="Read two adjacent Codex turns as JSON from stdin for a direct short reply",
+    )
     confirm.add_argument("--format", choices=("text", "json"), default="text")
 
     cancel_request = commands.add_parser(
@@ -255,6 +292,88 @@ def _add_read_options(command: argparse.ArgumentParser) -> None:
     )
 
 
+def _include_trade_question(payload, turn_id):
+    """Keep preparation and optional question binding together. Never approve here."""
+    if turn_id is None or payload.get("state") != "PENDING_EXPLICIT_CONFIRMATION":
+        return
+    from invest_agent.trade_dialog import register_question
+
+    store = LocalTradeGateStore(TRADE_GATE_ROOT)
+    proposal = store.load_proposal(payload["proposal_digest"])
+    question = register_question(store, proposal, turn_id=turn_id, now=datetime.now(UTC))
+    payload["trade_question"] = question
+    if payload.get("review_markdown"):
+        payload["review_markdown"] = payload["review_markdown"].rstrip() + "\n\n" + question
+
+
+def _mtss_review(session, client, turn_id, *, preview=False):
+    """Recheck the bond inventory and concentration without screening new purchases."""
+    snapshot = session.snapshot
+    gate = LocalTradeGateStore(TRADE_GATE_ROOT)
+    if not preview and gate.active_unapproved_digests(now=datetime.now(UTC)):
+        raise TradeProposalError("another proposal is pending")
+    policy = InvestmentPolicy.from_toml(POLICY_FILE)
+    manager_policy = ManagerPolicy.from_toml(POLICY_FILE)
+    bonds = BondPortfolioEnricher(MoexIssClient()).enrich(snapshot)
+    credit = CreditPortfolioAnalyzer(
+        CbrRatingsClient(),
+        CreditAnalysisPolicy.from_toml(POLICY_FILE),
+    ).analyze(bonds)
+    if bonds.failures or credit.failures:
+        raise TradeProposalError("incomplete bond or credit review for MTSS")
+    report = PortfolioManager(policy, manager_policy).recommend(
+        PortfolioAuditor(policy).audit(snapshot),
+        bonds,
+        credit,
+    )
+    proposal = ExactTradeProposalBuilder(
+        client=client,
+        investment_policy=policy,
+        manager_policy=manager_policy,
+        proposal_policy=TradeProposalPolicy.from_toml(POLICY_FILE),
+    ).build_manager_actions(
+        report=report,
+        snapshot=snapshot,
+        access_token=session.access_token,
+        actions=((MTSS_ISIN, Side.SELL),),
+    )
+    (order,) = proposal.orders
+    units, before, after = reduction(
+        snapshot,
+        proposal.risk_inputs,
+        order.limit_price,
+        policy.position_concentration_warning_share,
+    )
+    if units != order.quantity_units:
+        raise TradeProposalError("inconsistent stock reduction")
+    if preview:
+        return dict(
+            state="PREVIEW_ONLY",
+            orders_created=False,
+            ticker=order.ticker,
+            units=units,
+            bid_rub=str(order.limit_price),
+            group_share_before=str(before),
+            group_share_after=str(after),
+            review_markdown=f"Оценка MTSS по спросу {order.limit_price} ₽, "
+            f"{units} шт. Сохранённый список не менялся.",
+        )
+    payload = proposal_as_dict(proposal)
+    from invest_agent.order_review import render_order_review
+
+    payload.update(
+        remaining_units=int(holding(snapshot).quantity) - units,
+        group_share_before=str(before),
+        group_share_after=str(after),
+        review_markdown=render_order_review(payload),
+    )
+    if gate.active_unapproved_digests(now=datetime.now(UTC)):
+        raise TradeProposalError("another proposal is pending")
+    gate.save_proposal(proposal)
+    _include_trade_question(payload, turn_id)
+    return payload
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -279,23 +398,43 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
+        mtss = args.command == "proposal" and (args.reduce_mtss or args.preview_mtss)
+        if mtss and args.preview_mtss and (args.question_turn_id or args.reduce_mtss):
+            raise TradeProposalError("preview cannot create a proposal or a question")
+        if mtss and any(
+            (
+                args.orders_file,
+                args.isin,
+                args.side,
+                args.action,
+                args.sale_floor,
+                args.recommended_buys,
+                args.exclude_buy_isin,
+                args.current_cash_only,
+                args.settlement_term != "T0",
+            )
+        ):
+            raise TradeProposalError("MTSS review cannot be combined with other actions")
         if args.command == "proposal" and args.orders_file:
             if any(
-                (args.isin, args.side, args.action, args.recommended_buys, args.exclude_buy_isin)
+                (
+                    args.isin,
+                    args.side,
+                    args.action,
+                    args.sale_floor,
+                    args.recommended_buys,
+                    args.exclude_buy_isin,
+                )
             ):
                 raise TradeProposalError("--orders-file cannot be combined with manager actions")
-            from invest_agent.requested_purchase import reusable_requested_proposal
+            from invest_agent.requested_purchase import saved_purchase_status
 
-            prior = reusable_requested_proposal(
+            payload = saved_purchase_status(
                 args.orders_file,
                 LocalTradeGateStore(TRADE_GATE_ROOT),
             )
-            if prior is not None:
-                payload = proposal_as_dict(prior)
-                payload["existing_request"] = True
-                payload["approval_already_recorded"] = LocalTradeGateStore(
-                    TRADE_GATE_ROOT
-                ).approval_exists(prior.digest)
+            if payload is not None:
+                _include_trade_question(payload, args.question_turn_id)
                 print(json.dumps(payload, ensure_ascii=False, indent=2))
                 return 0
         if args.command == "history-report":
@@ -370,6 +509,21 @@ def main(argv: list[str] | None = None) -> int:
                     f"Последнее обновление: {report.updated_at.isoformat()}"
                 )
             return 0
+        if args.command == "trade-question":
+            from invest_agent.trade_dialog import register_question
+
+            store = LocalTradeGateStore(TRADE_GATE_ROOT)
+            proposal = store.load_proposal(args.digest)
+            print(
+                register_question(
+                    store,
+                    proposal,
+                    turn_id=args.turn_id,
+                    now=datetime.now(UTC),
+                    redisplay=args.redisplay,
+                )
+            )
+            return 0
         if args.command == "confirm":
             proposal_policy = TradeProposalPolicy.from_toml(POLICY_FILE)
             receipt = CodexConfirmationGate(
@@ -382,6 +536,7 @@ def main(argv: list[str] | None = None) -> int:
                     if args.confirmation_file
                     else args.user_confirmation
                 ),
+                reply_context=json.load(sys.stdin) if args.reply_context else None,
             )
             if args.format == "json":
                 print(json.dumps(receipt.as_dict(), ensure_ascii=False, indent=2))
@@ -414,10 +569,18 @@ def main(argv: list[str] | None = None) -> int:
             session = PortfolioReader(
                 client=bcs,
                 token_store=PrivateFileRefreshTokenStore(token_file),
-                normalizer=BcsPortfolioNormalizer(),
+                normalizer=MtssSettlementReader() if mtss else BcsPortfolioNormalizer(),
                 is_iis=True,
             ).refresh_session()
             snapshot = session.snapshot
+        if mtss:
+            result = _mtss_review(session, bcs, args.question_turn_id, preview=args.preview_mtss)
+            print(
+                json.dumps(result, ensure_ascii=False, indent=2)
+                if args.format == "json"
+                else result["review_markdown"]
+            )
+            return 0
         if args.command == "risk-watch":
             from invest_agent.risk_watch import run_watch
 
@@ -434,6 +597,7 @@ def main(argv: list[str] | None = None) -> int:
                 policy_file=POLICY_FILE,
                 store=LocalTradeGateStore(TRADE_GATE_ROOT),
             )
+            _include_trade_question(payload, args.question_turn_id)
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
         if args.command == "cash-terms":
@@ -589,6 +753,7 @@ def main(argv: list[str] | None = None) -> int:
                     access_token=session.access_token,
                     actions=actions,
                     available_cash_rub=proposal_cash_rub,
+                    sale_floors=_sale_floors(args.sale_floor),
                 )
                 payload = proposal_as_dict(proposal)
                 payload["user_facing_name"] = "список заявок"
@@ -647,6 +812,11 @@ def main(argv: list[str] | None = None) -> int:
                 gate = LocalTradeGateStore(TRADE_GATE_ROOT)
                 gate.save_proposal(proposal)
                 gate._atomic_json(gate.pending / f"{proposal.digest}-review.json", public_payload)
+                _include_trade_question(payload, args.question_turn_id)
+                if "trade_question" in payload:
+                    public_payload["trade_question"] = payload["trade_question"]
+                    review += "\n\n" + payload["trade_question"]
+                    public_payload["review_markdown"] = review
                 if args.format == "json":
                     print(
                         json.dumps(
@@ -836,7 +1006,10 @@ def _configured_path_from_local_env(
 
 def _selected_manager_actions(args, report) -> tuple[tuple[str, Side], ...]:
     if not args.recommended_buys:
-        return _parse_exact_actions(args)
+        actions = _parse_exact_actions(args)
+        if any(isin == MTSS_ISIN for isin, _ in actions):
+            raise TradeProposalError("use the separate MTSS concentration review")
+        return actions
     if args.action or args.isin or args.side:
         raise TradeProposalError("--recommended-buys cannot be mixed with explicit actions")
     if not args.current_cash_only:
@@ -851,6 +1024,22 @@ def _selected_manager_actions(args, report) -> tuple[tuple[str, Side], ...]:
     if not actions:
         raise TradeProposalError("fresh recommendation has no funded purchases")
     return actions
+
+
+def _sale_floors(entries):
+    if not entries:
+        return None
+    result = {}
+    for entry in entries:
+        try:
+            isin, units, price = entry.split(":")
+            isin = isin.strip().upper()
+            if not isin or isin in result:
+                raise ValueError
+            result[isin] = (int(units), Decimal(price))
+        except (ValueError, ArithmeticError) as error:
+            raise TradeProposalError("expected unique ISIN:UNITS:MIN_PRICE") from error
+    return result
 
 
 def _parse_exact_actions(args) -> tuple[tuple[str, Side], ...]:

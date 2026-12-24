@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
+from test_bond_report import bond, position
+
+from invest_agent.bond_report import EnrichedBondPosition
 from invest_agent.http import HttpResponse
 from invest_agent.rates import (
     CBR_KEY_RATE_URL,
@@ -31,6 +35,35 @@ class FakeTransport:
 
 
 class RateModelTests(unittest.TestCase):
+    def test_floaters_are_not_mistaken_for_long_fixed_bonds(self) -> None:
+        model = BondRateModel(RateScenarioPolicy.from_toml(POLICY_PATH))
+        observed = KeyRateObservation(Decimal(14), NOW.date(), NOW, CBR_KEY_RATE_URL)
+        original = bond("TEST", 1)
+        for label, benchmark in (
+            ("Облигация с плавающим купоном", "RREFKEYR"),
+            ("Облигация с плавающим купоном", None),
+            (None, "RREFKEYR"),
+        ):
+            facts = replace(
+                original.facts,
+                bond_type=label,
+                coupon_benchmark=benchmark,
+                coupon_benchmark_spread=Decimal("1.75") if benchmark else None,
+            )
+            market = replace(
+                original.market,
+                duration_days=Decimal(772),
+                effective_yield_percent=Decimal("-0.662"),
+            )
+            record = EnrichedBondPosition(
+                position("TEST", "10000"), replace(original, facts=facts, market=market), None, ()
+            )
+            self.assertIsNone(record.comparable_effective_yield_percent)
+            result = model._analyze_bond(record, observed)
+            self.assertEqual(
+                result.model_type, "KEY_RATE_FLOATER" if benchmark else "UNSUPPORTED_FLOATER"
+            )
+
     def test_recognizes_moex_key_rate_benchmark_code(self) -> None:
         self.assertTrue(is_key_rate_benchmark("RREFKEYR"))
         self.assertTrue(is_key_rate_benchmark("Ключевая ставка Банка России"))

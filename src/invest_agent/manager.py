@@ -189,6 +189,7 @@ class NewBondManagerDecision:
     moex_market_url: str
     list_level: int = 2
     observation: MoexBondSnapshot | None = None
+    rating_history: tuple[dict, ...] = ()
 
     @property
     def risk_return_score(self) -> Decimal:
@@ -1490,6 +1491,7 @@ def _new_candidate_decisions(
             moex_market_url=candidate.moex_market_url,
             list_level=candidate.list_level,
             observation=candidate.observation,
+            rating_history=candidate.rating_history,
         )
         for candidate in universe.candidates
     ]
@@ -1705,6 +1707,7 @@ def _new_candidate_as_dict(candidate: NewBondManagerDecision) -> dict[str, Any]:
         "reference_buy_price_percent": _decimal_text(candidate.reference_buy_price_percent),
         "turnover_today_rub": _decimal_text(candidate.turnover_today_rub),
         "list_level": candidate.list_level,
+        "rating_events": list(candidate.rating_history),
         "ranking_score": _decimal_text(candidate.ranking_score),
         "recommended_add_rub": _decimal_text(candidate.recommended_add_rub),
         "reasons": list(candidate.reasons),

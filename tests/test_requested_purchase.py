@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from test_executor import proposal as fake_proposal
 from test_trade_proposal import (
     ISIN,
     NOW,
@@ -23,6 +24,7 @@ from test_trade_proposal import (
 
 from invest_agent.approval import ApprovalViolation
 from invest_agent.domain import Side
+from invest_agent.executor import LocalExecutionStore
 from invest_agent.market_observation import validate_market_observation
 from invest_agent.requested_purchase import (
     build_requested_purchase,
@@ -30,6 +32,7 @@ from invest_agent.requested_purchase import (
     prior_requested_proposal,
     read_purchase_request,
     reusable_requested_proposal,
+    saved_purchase_status,
 )
 from invest_agent.trade_proposal import (
     CodexConfirmationGate,
@@ -40,6 +43,177 @@ from invest_agent.trade_proposal import (
     TradeProposalPolicy,
     validate_semantic_confirmation,
 )
+
+
+def saved_request(directory, *, now=NOW):
+    root = Path(directory)
+    path = root / "request.json"
+    store = LocalTradeGateStore(root / "state")
+    package = fake_proposal()
+    order = replace(
+        package.orders[0],
+        quote_observed_at=now,
+        order_valid_until=now + timedelta(hours=1),
+    )
+    package = replace(
+        package,
+        created_at=now,
+        expires_at=now + timedelta(minutes=10),
+        orders=(order,),
+    )
+    path.write_text(
+        json.dumps(
+            {
+                "request_id": str(uuid.uuid4()),
+                "expires_at": order.order_valid_until.isoformat(),
+                "buys": [
+                    {
+                        "isin": order.ticker,
+                        "units": order.quantity_units,
+                        "limit_price": str(order.limit_price),
+                    }
+                ],
+            }
+        )
+    )
+    request_id, digest, _, _ = read_purchase_request(path)
+    store.save_proposal(package)
+    store._atomic_json(
+        store.root / "requests" / f"{request_id}.json",
+        {
+            "request_digest": digest,
+            "proposal_digest": package.digest,
+        },
+    )
+    return path, store, package
+
+
+class SavedPurchaseStatusTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path, self.store, self.package = saved_request(directory.name)
+        self.gate = CodexConfirmationGate(
+            store=self.store,
+            approval_ttl_seconds=60,
+            now=lambda: NOW,
+        )
+        self.executions = LocalExecutionStore(self.store.root / "executions")
+
+    def approve(self):
+        return self.gate.confirm_semantic(
+            proposal_digest=self.package.digest,
+            user_message="Покупаем предложенные активы",
+        )
+
+    def read(self, seconds=0):
+        return saved_purchase_status(self.path, self.store, now=NOW + timedelta(seconds=seconds))
+
+    def test_only_active_unapproved_package_has_confirmation_examples(self):
+        pending = self.read()
+        self.assertEqual(pending["state"], "PENDING_EXPLICIT_CONFIRMATION")
+        self.assertTrue(pending["confirmation_examples"])
+        receipt = self.approve()
+        with patch.object(self.store, "save_approval") as save:
+            for _ in range(2):
+                result = self.read()
+                self.assertEqual(result["state"], receipt.state)
+                self.assertTrue(result["approval_already_recorded"])
+                self.assertFalse(result["orders_created"])
+                self.assertNotIn("confirmation_examples", result)
+            save.assert_not_called()
+        with self.assertRaisesRegex(ApprovalViolation, "already confirmed"):
+            self.approve()
+        self.assertEqual(self.read(60)["state"], "APPROVAL_EXPIRED")
+        self.assertNotIn("confirmation_examples", self.read(60))
+        self.assertIsNone(self.read(600))  # Existing unsubmitted technical refresh.
+        self.assertEqual(self.read(3600)["state"], "REQUEST_EXPIRED")
+
+    def test_superseded_or_revoked_proposals_are_not_confirmable(self):
+        self.store.save_proposal(replace(self.package, proposal_id="another"))
+        self.assertEqual(self.read()["state"], "SUPERSEDED")
+        self.assertNotIn("confirmation_examples", self.read())
+        self.store.revoke_proposal(self.package.digest, reason="withdrawn")
+        for seconds in (0, 601):
+            self.assertEqual(self.read(seconds)["state"], "REVOKED")
+            self.assertNotIn("confirmation_examples", self.read(seconds))
+
+    def test_cancelled_request_does_not_prompt_or_refresh(self):
+        self.approve()
+        cancel_purchase_request(self.path, self.store, reason="owner cancelled")
+        result = self.read(600)
+        self.assertEqual(result["state"], "CANCELLED_BY_OWNER")
+        self.assertTrue(result["approval_already_recorded"])
+        self.assertFalse(result["orders_created"])
+        self.assertNotIn("confirmation_examples", result)
+
+    def test_preflight_block_is_distinct_from_a_possible_submission(self):
+        journal = self.executions.claim(self.package, self.approve(), now=NOW)
+        journal["state"] = "BLOCKED_BEFORE_SUBMISSION"
+        self.executions.save(journal)
+        result = self.read()
+        self.assertEqual(result["state"], "BLOCKED_BEFORE_SUBMISSION")
+        self.assertFalse(result["orders_created"])
+        self.assertNotIn("confirmation_examples", result)
+        self.assertIsNone(self.read(601))
+        journal["orders"][0]["state"] = "SUBMISSION_INTENT"
+        self.executions.save(journal)
+        self.assertTrue(self.read(601)["reconciliation_required"])
+        journal["proposal_id"] = "different"
+        self.executions.save(journal)
+        with self.assertRaisesRegex(TradeProposalError, "invalid"):
+            self.read(601)
+
+    def test_corrupt_approval_never_reverts_to_pending(self):
+        self.approve()
+        path = self.store.approved / f"{self.package.digest}.json"
+        stored = json.loads(path.read_text())
+        self.store._atomic_json(path, {**stored, "proposal_id": "different"})
+        with self.assertRaisesRegex(TradeProposalError, "does not match"):
+            self.read()
+
+    def test_possible_submission_survives_revocation_and_expiry_until_reconciled(self):
+        journal = self.executions.claim(self.package, self.approve(), now=NOW)
+        journal["state"] = "PREFLIGHT_PASSED"
+        journal["orders"][0]["state"] = "SUBMISSION_INTENT"
+        self.executions.save(journal)
+        cancel_purchase_request(self.path, self.store, reason="owner cancelled")
+        result = self.read(3601)
+        self.assertEqual(result["state"], "RECONCILIATION_REQUIRED")
+        self.assertTrue(result["reconciliation_required"])
+        self.assertIsNone(result["orders_created"])
+        self.assertNotIn("confirmation_examples", result)
+        self.assertTrue(result["request_cancelled"])
+        self.assertTrue(result["request_expired"])
+        journal["state"] = "COMPLETE"
+        journal["orders"][0].update(state="CANCELLED", executed_quantity=2, remained_quantity=3)
+        self.executions.save(journal)
+        result = self.read(3601)
+        self.assertEqual(result["state"], "COMPLETE")
+        self.assertTrue(result["orders_created"])
+        self.assertFalse(result["reconciliation_required"])
+        self.assertEqual(result["orders"][0]["state"], "CANCELLED")
+        self.assertEqual(result["orders"][0]["executed_quantity"], 2)
+        self.assertNotIn("confirmation_examples", result)
+
+    def test_builder_never_prepares_or_resubmits_a_completed_purchase(self):
+        journal = self.executions.claim(self.package, self.approve(), now=NOW)
+        journal["state"] = "COMPLETE"
+        journal["orders"][0].update(state="FILLED", executed_quantity=5, remained_quantity=0)
+        self.executions.save(journal)
+        bcs = Mock()
+        result = build_requested_purchase(
+            path=self.path,
+            session=None,
+            bcs=bcs,
+            policy_file=POLICY_PATH,
+            store=self.store,
+        )
+        self.assertEqual(result["state"], "COMPLETE")
+        self.assertEqual(result["orders"][0]["state"], "FILLED")
+        self.assertEqual(result["proposal_digest"], self.package.digest)
+        self.assertNotIn("confirmation_examples", result)
+        self.assertFalse(bcs.mock_calls)
 
 
 class RequestedPurchaseTests(unittest.TestCase):

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from invest_agent.domain import InstrumentType, PortfolioSnapshot, Position
 from invest_agent.market.moex import (
     MoexApiError,
+    MoexBondFacts,
     MoexBondMarketData,
     MoexBondSnapshot,
     MoexContractError,
@@ -43,7 +44,7 @@ class EnrichedBondPosition:
 
     @property
     def yield_interpretation(self) -> str:
-        if _is_floater(self.moex.facts.bond_type):
+        if is_floater(self.moex.facts):
             return "FLOATER_REQUIRES_RATE_SCENARIO"
         if _is_explicit_discount(self.moex):
             return (
@@ -59,7 +60,7 @@ class EnrichedBondPosition:
 def market_yield(moex: MoexBondSnapshot) -> tuple[Decimal | None, str]:
     """Same indication for screening and review. Never an IRR at the order limit."""
     facts, market = moex.facts, moex.market
-    if _is_floater(facts.bond_type):
+    if is_floater(facts):
         return None, "для флоатера нужен сценарий ставки"
     if _is_explicit_discount(moex):
         calculation = _discount_yield_calculation(moex)
@@ -133,7 +134,7 @@ def _discount_yield_calculation(moex: MoexBondSnapshot) -> dict[str, Any] | None
     ):
         return None
     face, price = facts.face_value, market.offer_percent
-    quote_moment = market.system_moment or market.trade_moment
+    quote_moment = market.system_moment
     if (
         face is None
         or not face.is_finite()
@@ -505,7 +506,7 @@ def _missing_fields(moex: MoexBondSnapshot, emitter: MoexEmitter | None) -> tupl
     if market is None:
         missing.extend(("котировки", "доходность", "дюрация", "ликвидность"))
         return tuple(missing)
-    if _is_floater(facts.bond_type):
+    if is_floater(facts):
         missing.append("сопоставимая доходность: флоатер требует сценария ставки")
     elif _is_explicit_discount(moex) and discount_calculation is None:
         missing.append("доходность дисконтной облигации: нужна проверка выплат и котировки")
@@ -627,6 +628,7 @@ def _market_as_dict(
         "trading_status": market.trading_status,
         "trade_moment": _datetime_text(market.trade_moment),
         "system_moment": _datetime_text(market.system_moment),
+        "yield_system_moment": _datetime_text(market.yield_system_moment),
     }
 
 
@@ -659,7 +661,7 @@ def _yield_text(record: EnrichedBondPosition) -> str:
     if comparable is not None:
         return _percent_or_na(comparable)
     facts = record.moex.facts
-    if _is_floater(facts.bond_type):
+    if is_floater(facts):
         benchmark = facts.coupon_benchmark or "плавающий бенчмарк"
         spread = facts.coupon_benchmark_spread
         spread_text = "" if spread is None else f" + {spread}%"
@@ -667,5 +669,11 @@ def _yield_text(record: EnrichedBondPosition) -> str:
     return "н/д"
 
 
-def _is_floater(bond_type: str | None) -> bool:
-    return bond_type is not None and "флоат" in bond_type.casefold()
+def is_floater(facts: MoexBondFacts) -> bool:
+    """ISS may describe floating coupons without the word «флоатер»."""
+    description = f"{facts.bond_type or ''} {facts.bond_subtype or ''}".casefold()
+    return bool(
+        facts.coupon_benchmark
+        or facts.coupon_benchmark_spread is not None
+        or any(word in description for word in ("флоат", "плавающ", "float"))
+    )
