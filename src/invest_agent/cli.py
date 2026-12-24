@@ -231,6 +231,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Register the same unapproved terms before showing them again in a new turn",
     )
 
+    review = commands.add_parser(
+        "review-reply", help="Verify adjacent live turns and return a read-only reply reference"
+    )
+    review.add_argument("--digest", required=True)
     confirm = commands.add_parser(
         "confirm",
         help="Record an explicit semantic Codex confirmation without sending an order",
@@ -242,7 +246,7 @@ def build_parser() -> argparse.ArgumentParser:
     confirmation_input.add_argument(
         "--reply-context",
         action="store_true",
-        help="Read two adjacent Codex turns as JSON from stdin for a direct short reply",
+        help="Read adjacent live turns and the matching Codex interpretation from stdin",
     )
     confirm.add_argument("--format", choices=("text", "json"), default="text")
 
@@ -301,6 +305,8 @@ def _include_trade_question(payload, turn_id):
     store = LocalTradeGateStore(TRADE_GATE_ROOT)
     proposal = store.load_proposal(payload["proposal_digest"])
     question = register_question(store, proposal, turn_id=turn_id, now=datetime.now(UTC))
+    payload.pop("confirmation_examples", None)
+    payload["confirmation_mode"] = "CODEX_REPLY"
     payload["trade_question"] = question
     if payload.get("review_markdown"):
         payload["review_markdown"] = payload["review_markdown"].rstrip() + "\n\n" + question
@@ -523,6 +529,14 @@ def main(argv: list[str] | None = None) -> int:
                     redisplay=args.redisplay,
                 )
             )
+            return 0
+        if args.command == "review-reply":
+            from invest_agent.trade_dialog import review_reply
+
+            store = LocalTradeGateStore(TRADE_GATE_ROOT)
+            proposal = store.load_proposal(args.digest)
+            reference = review_reply(store, proposal, json.load(sys.stdin), datetime.now(UTC))
+            print(json.dumps(reference, ensure_ascii=False))
             return 0
         if args.command == "confirm":
             proposal_policy = TradeProposalPolicy.from_toml(POLICY_FILE)

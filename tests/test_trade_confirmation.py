@@ -160,16 +160,19 @@ class TradeConfirmationTests(unittest.TestCase):
                 self.store.save_proposal(p)
                 with self.assertRaises(ApprovalViolation):
                     self.gate.confirm_semantic(proposal_digest=p.digest, user_message=text)
-                self._question(p)
+                question = self._question(p)
+                ctx = self._interpreted(p, self._dialog(question, text), intent="authorize")
                 with (
                     patch.dict("os.environ", CODEX_THREAD_ID="other-chat"),
                     self.assertRaises(ApprovalViolation),
                 ):
-                    self.gate.confirm_semantic(proposal_digest=p.digest, user_message=text)
-                receipt = self.gate.confirm_semantic(proposal_digest=p.digest, user_message=text)
-                self.assertEqual(
-                    receipt.confirmation_evidence_digest, hashlib.sha256(text.encode()).hexdigest()
-                )
+                    self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=ctx)
+                altered = self._dialog(question, text + " ")
+                altered["interpretation"] = ctx["interpretation"]
+                with self.assertRaises(ApprovalViolation):
+                    self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=altered)
+                receipt = self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=ctx)
+                self.assertEqual(receipt.confirmation_mode, "CODEX_REPLY")
                 self.assertEqual(receipt.approval.proposal_digest, p.digest)
                 self.assertFalse(receipt.orders_created)
                 with self.assertRaises(ApprovalViolation):
@@ -326,6 +329,136 @@ class TradeConfirmationTests(unittest.TestCase):
             ],
         }
 
+    def _interpreted(self, p, ctx, *, intent, store=None, review=None, **changes):
+        """Fixture for the conversational agent's assessment, never a classifier."""
+        from invest_agent.trade_dialog import review_reply
+
+        if review is None:
+            review = review_reply(store or self.store, p, ctx, NOW + timedelta(seconds=2))
+        decision = {key: review[key] for key in ("reference", "message_id", "proposal_digest")}
+        decision.update(
+            intent=intent,
+            side=p.orders[0].side.value,
+            scope="all_displayed_orders",
+            changes=[],
+            conditions=[],
+            objections=[],
+            ambiguities=[],
+        )
+        decision.update(changes)
+        return {**ctx, "interpretation": decision}
+
+    def test_model_assessment_is_required_even_for_an_explicit_command(self):
+        from invest_agent.trade_dialog import review_reply
+
+        self.enterContext(patch.dict("os.environ", CODEX_THREAD_ID="test-dialog"))
+        p = self.packages[Side.BUY]
+        question = self._question(p)
+        ctx = self._dialog(question, "покупай")
+        with self.assertRaises(ApprovalViolation):
+            self.gate.confirm_semantic(proposal_digest=p.digest, user_message="покупай")
+        for value in (None, {}, True, "authorize", {"intent": "authorize"}):
+            malformed = {**ctx, "interpretation": value}
+            with self.assertRaises(ApprovalViolation):
+                review_reply(self.store, p, malformed, NOW + timedelta(seconds=2))
+            with self.assertRaises(ApprovalViolation):
+                self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=malformed)
+        self.assertFalse(self.store.approval_exists(p.digest))
+
+    def test_interpretation_cannot_move_to_different_evidence_or_modify_terms(self):
+        from copy import deepcopy
+
+        self.enterContext(patch.dict("os.environ", CODEX_THREAD_ID="test-dialog"))
+        p = self.packages[Side.BUY]
+        question = self._question(p)
+        ctx = self._interpreted(p, self._dialog(question), intent="authorize")
+        for key, value in (
+            ("side", "SELL"),
+            ("scope", "some_orders"),
+            ("intent", True),
+            ("intent", "reject"),
+            ("intent", "unrelated"),
+            ("conditions", ["later"]),
+            ("changes", ["quantity"]),
+            ("objections", ["veto"]),
+            ("ambiguities", ["side"]),
+            ("reference", "other"),
+            ("message_id", "other"),
+            ("proposal_digest", "other"),
+            ("changes", False),
+            ("unknown", "ignored"),
+        ):
+            changed = deepcopy(ctx)
+            changed["interpretation"][key] = value
+            with self.subTest(key=key), self.assertRaises(ApprovalViolation):
+                self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=changed)
+        for key in ctx["interpretation"]:
+            incomplete = deepcopy(ctx)
+            del incomplete["interpretation"][key]
+            with self.subTest(missing=key), self.assertRaises(ApprovalViolation):
+                self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=incomplete)
+        for turn, key, value in (
+            (0, "id", "replacement"),
+            (1, "id", "another"),
+            (0, "content", [{"type": "text", "text": "ок\nСтоп"}]),
+            (1, "text", "Другое сообщение\n" + question),
+        ):
+            changed = deepcopy(ctx)
+            changed["turns"][turn]["items"][0][key] = value
+            with self.subTest(turn=turn, key=key), self.assertRaises(ApprovalViolation):
+                self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=changed)
+        self.assertFalse(self.store.approval_exists(p.digest))
+
+    def test_same_reply_after_discussion_of_rules_and_after_a_trade_question(self):
+        from invest_agent.trade_dialog import review_reply
+
+        self.enterContext(patch.dict("os.environ", CODEX_THREAD_ID="test-dialog"))
+        p = self.packages[Side.BUY]
+        question = self._question(p)
+        response = "именно так и сделаем"
+        discussion = self._dialog("Упростить подтверждение в проекте?", response)
+        with self.assertRaises(ApprovalViolation):
+            review_reply(self.store, p, discussion, NOW + timedelta(seconds=2))
+        self.assertFalse(self.store.approval_exists(p.digest))
+        ctx = self._interpreted(p, self._dialog(question, response), intent="authorize")
+        receipt = self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=ctx)
+        self.assertEqual(receipt.approval.proposal_digest, p.digest)
+        self.assertFalse(receipt.orders_created)
+
+    def test_chat_accepts_free_form_with_only_the_scoped_model_decision(self):
+        self.enterContext(patch.dict("os.environ", CODEX_THREAD_ID="test-dialog"))
+        self.enterContext(
+            patch(
+                "invest_agent.trade_proposal.validate_semantic_confirmation",
+                side_effect=AssertionError,
+            )
+        )
+        for reply, intent in (
+            ("Расскажи, как прошло. Отправлять будем потом.", "defer"),
+            ("Оформляй как показала, только не продавай вторую бумагу.", "revise"),
+            ("Ты предлагаешь именно это?", "clarify"),
+            ("Да, это про доработку правил.", "unrelated"),
+            ("Сделка отменяется.", "reject"),
+            ("В таком виде можно отправлять. Потом расскажи, как прошло.", "authorize"),
+            ("Оформляй как показала, только не переспрашивай.", "authorize"),
+            ("Go ahead as proposed.", "authorize"),
+        ):
+            with self.subTest(reply=reply):
+                p = replace(self.packages[Side.SELL], proposal_id=str(hash(intent + reply)))
+                question = self._question(p)
+                ctx = self._interpreted(p, self._dialog(question, reply), intent=intent)
+                if intent == "authorize":
+                    receipt = self.gate.confirm_semantic(
+                        proposal_digest=p.digest, reply_context=ctx
+                    )
+                    self.assertFalse(receipt.orders_created)
+                    self.assertNotIn(reply, json.dumps(receipt.as_dict(), ensure_ascii=False))
+                else:
+                    with self.assertRaises(ApprovalViolation):
+                        self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=ctx)
+                    self.assertFalse(self.store.approval_exists(p.digest))
+                    self.store.revoke_proposal(p.digest, reason="end fixture")
+
     def test_short_reply_is_scoped_to_one_question_and_one_side(self):
         for side in (Side.BUY, Side.SELL):
             for answer in ("ок", "OK!", "Да", "Окей", "да, давай", "Согласовываю", "хорошо"):
@@ -339,7 +472,7 @@ class TradeConfirmationTests(unittest.TestCase):
                         self.assertIn(order.ticker, question)
                         self.assertIn(f"{order.quantity_units} шт.", question)
                         self.assertIn(str(order.limit_price).replace(".", ",") + "%", question)
-                    ctx = self._dialog(question, answer)
+                    ctx = self._interpreted(p, self._dialog(question, answer), intent="authorize")
                     receipt = self.gate.confirm_semantic(
                         proposal_digest=p.digest, reply_context=ctx
                     )
@@ -365,17 +498,14 @@ class TradeConfirmationTests(unittest.TestCase):
             with self.subTest(reply=reply):
                 p = replace(self.packages[Side.BUY], proposal_id=reply)
                 question = self._question(p)
-                receipt = self.gate.confirm_semantic(
-                    proposal_digest=p.digest, reply_context=self._dialog(question, reply)
-                )
+                ctx = self._interpreted(p, self._dialog(question, reply), intent="authorize")
+                receipt = self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=ctx)
                 self.assertEqual(receipt.approval.proposal_digest, p.digest)
                 self.assertFalse(receipt.orders_created)
                 with self.assertRaises(ApprovalViolation):
-                    self.gate.confirm_semantic(
-                        proposal_digest=p.digest, reply_context=self._dialog(question, reply)
-                    )
+                    self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=ctx)
 
-    def test_past_failure_does_not_mask_conditions_or_revive_an_order(self):
+    def test_unassessed_message_or_existing_journal_cannot_authorize(self):
         self.enterContext(patch.dict("os.environ", CODEX_THREAD_ID="test-dialog"))
         p = self.packages[Side.BUY]
         question = self._question(p)
@@ -408,13 +538,16 @@ class TradeConfirmationTests(unittest.TestCase):
                 self.gate.confirm_semantic(
                     proposal_digest=p.digest, reply_context=self._dialog(question, message)
                 )
+        assessed = self._interpreted(
+            p, self._dialog(question, "почему не получилось?\nдавай покупай"), intent="authorize"
+        )
         history = self.store.root / "executions"
         history.mkdir(exist_ok=True)
         (history / f"{p.digest}.json").write_text("{}")
         with self.assertRaises(ApprovalViolation):
             self.gate.confirm_semantic(
                 proposal_digest=p.digest,
-                reply_context=self._dialog(question, "почему не получилось?\nдавай покупай"),
+                reply_context=assessed,
             )
         self.assertFalse(self.store.approval_exists(p.digest))
 
@@ -450,7 +583,9 @@ class TradeConfirmationTests(unittest.TestCase):
             self.assertFalse(self.store.approval_exists(p.digest))
             self.gate.confirm_semantic(
                 proposal_digest=p.digest,
-                reply_context=self._dialog(data["review_markdown"], "ок давай"),
+                reply_context=self._interpreted(
+                    p, self._dialog(data["review_markdown"], "ок давай"), intent="authorize"
+                ),
             )
 
     def test_cli_prepared_list_to_bound_reply_without_broker_or_duplicate(self):
@@ -483,6 +618,8 @@ class TradeConfirmationTests(unittest.TestCase):
             self.assertEqual(main(cmd), 0)
             pending = json.loads(out.getvalue())
             self.assertEqual(pending["proposal_digest"], package.digest)
+            self.assertNotIn("confirmation_examples", pending)
+            self.assertEqual(pending["confirmation_mode"], "CODEX_REPLY")
             self.assertFalse(store.approval_exists(package.digest))
             self.assertFalse(pending["orders_created"])
             ctx = self._dialog(
@@ -490,6 +627,15 @@ class TradeConfirmationTests(unittest.TestCase):
             )
             out.seek(0)
             out.truncate(0)
+            cli_clock.now.return_value = NOW + timedelta(seconds=2)
+            with patch("sys.stdin", io.StringIO(json.dumps(ctx))):
+                self.assertEqual(main(["review-reply", "--digest", package.digest]), 0)
+            review = json.loads(out.getvalue())
+            self.assertNotIn("Давай покупай", json.dumps(review, ensure_ascii=False))
+            self.assertFalse(store.approval_exists(package.digest))
+            out.seek(0)
+            out.truncate(0)
+            ctx = self._interpreted(package, ctx, intent="authorize", review=review)
             with patch("sys.stdin", io.StringIO(json.dumps(ctx))):
                 self.assertEqual(
                     main(
@@ -567,12 +713,127 @@ class TradeConfirmationTests(unittest.TestCase):
         ctx = self._dialog(question)
         ctx["turns"].insert(1, {"id": "intervening-turn"})
         variants.append(ctx)
+        valid = self._interpreted(p, self._dialog(question), intent="authorize")
         for ctx in variants:
+            ctx["interpretation"] = valid["interpretation"]
             with self.subTest(ctx=ctx), self.assertRaises(ApprovalViolation):
                 self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=ctx)
+
         with self.assertRaises(ApprovalViolation):
             self.gate.confirm_semantic(proposal_digest=p.digest, user_message="ок")
         self.assertFalse(self.store.approval_exists(p.digest))
+
+    def test_multiple_assents_require_an_exact_registered_question(self):
+        self.enterContext(patch.dict("os.environ", CODEX_THREAD_ID="test-dialog"))
+        for side in (Side.BUY, Side.SELL):
+            for index, message in enumerate(
+                (
+                    "да ок давай ",
+                    "Да, ОК, давай!!!",
+                    "да\nок\nдавай",
+                    "Ок, да, хорошо, подтверждаю",
+                    "Да выполняй, выполняй",
+                    "да, конечно, давай)))",
+                    "Да, я согласен, пожалуйста",
+                    "ОК! Да! Давай!",
+                )
+            ):
+                with self.subTest(message=message, side=side):
+                    proposal = replace(self.packages[side], proposal_id=f"{side}-{index}")
+                    question = self._question(proposal)
+                    with self.assertRaises(ApprovalViolation):
+                        self.gate.confirm_semantic(
+                            proposal_digest=proposal.digest, user_message=message
+                        )
+                    with self.assertRaisesRegex(ApprovalViolation, "final line"):
+                        self.gate.confirm_semantic(
+                            proposal_digest=proposal.digest,
+                            reply_context=self._dialog("Обзор портфеля", message),
+                        )
+                    receipt = self.gate.confirm_semantic(
+                        proposal_digest=proposal.digest,
+                        reply_context=self._interpreted(
+                            proposal, self._dialog(question, message), intent="authorize"
+                        ),
+                    )
+                    self.assertEqual(receipt.approval.proposal_digest, proposal.digest)
+                    self.assertFalse(receipt.orders_created)
+
+    def test_uninterpreted_message_is_never_an_authorization(self):
+        self.enterContext(patch.dict("os.environ", CODEX_THREAD_ID="test-dialog"))
+        for side, same, other in ((Side.BUY, "покупай", "продай"), (Side.SELL, "продавай", "купи")):
+            p = self.packages[side]
+            question = self._question(p)
+            for message in (
+                "да ок давай?",
+                "да ок давай\nнет",
+                "да но давай",
+                "не да ок давай",
+                "да ок, только половину",
+                "да ок если цена упадет",
+                "ок давай на все",
+                "да ок пусть 4",
+                "да ок давай по рынку",
+                "да, ок или давай",
+                "да ок давай потом",
+                "да ок давай и снизь концентрацию",
+                "да ок давай исправь правила",
+                "да ок давай\nотмена",
+                "пожалуйста",
+                "да ок давай\nне покупай",
+                "да ок давай\nне продавай",
+                f"да ок {other}",
+                f"{same} и {other}",
+                f"да, {same} {same}",
+                f"да ок {same}, {other}",
+                f"да ок {same} из отчёта",
+            ):
+                with self.subTest(message=message), self.assertRaises(ApprovalViolation):
+                    self.gate.confirm_semantic(
+                        proposal_digest=p.digest, reply_context=self._dialog(question, message)
+                    )
+            self.assertFalse(self.store.approval_exists(p.digest))
+            self.gate.confirm_semantic(
+                proposal_digest=p.digest,
+                reply_context=self._interpreted(
+                    p, self._dialog(question, f"да ок давай {same}, пожалуйста"), intent="authorize"
+                ),
+            )
+
+    def test_one_reply_one_fake_broker_order_even_on_retry(self):
+        import test_executor as fake
+
+        from invest_agent.trade_dialog import register_question
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.dict("os.environ", CODEX_THREAD_ID="test-dialog"),
+        ):
+            p = fake.proposal()
+            clock = fake.MutableClock()
+            executor, broker, _ = fake.ExactPackageExecutorTests()._executor(
+                temp, p, approve=False, clock=clock
+            )
+            store = LocalTradeGateStore(Path(temp) / "gate")
+            self.assertEqual({order.side for order in p.orders}, {Side.BUY})
+            question = register_question(store, p, turn_id="ask", now=clock.now())
+            clock.sleep(2)
+            gate = CodexConfirmationGate(store=store, approval_ttl_seconds=600, now=clock.now)
+            ctx = self._interpreted(
+                p,
+                self._dialog(question, "покупай, пожалуйста, хватит переспрашивать"),
+                intent="authorize",
+                store=store,
+            )
+            receipt = gate.confirm_semantic(proposal_digest=p.digest, reply_context=ctx)
+            self.assertEqual(broker.create_count, 0)
+            with self.assertRaises(ApprovalViolation):
+                gate.confirm_semantic(proposal_digest=p.digest, reply_context=ctx)
+            for _ in range(2):
+                result = executor.execute(receipt.approval.proposal_digest)
+                self.assertEqual(result.state, "COMPLETE")
+            self.assertEqual(broker.create_count, 1)
+            self.assertEqual(tuple(broker.created.values()), p.orders)
 
     def test_reply_cannot_follow_a_refresh_or_a_revocation(self):
         from invest_agent.trade_dialog import register_question
@@ -580,7 +841,7 @@ class TradeConfirmationTests(unittest.TestCase):
         self.enterContext(patch.dict("os.environ", CODEX_THREAD_ID="test-dialog"))
         p = self.packages[Side.BUY]
         question = self._question(p)
-        ctx = self._dialog(question)
+        ctx = self._interpreted(p, self._dialog(question), intent="authorize")
         with self.assertRaises(ApprovalViolation):
             register_question(self.store, p, turn_id="different-turn", now=NOW)
         with self.assertRaises(ApprovalViolation):
@@ -635,6 +896,7 @@ class TradeConfirmationTests(unittest.TestCase):
         with self.assertRaises(ApprovalViolation):
             self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=ctx)
         ctx["turns"][1]["completedAt"] = int(later.timestamp())
+        ctx = self._interpreted(p, ctx, intent="authorize")
         self.gate.confirm_semantic(proposal_digest=p.digest, reply_context=ctx)
         with self.assertRaises(ApprovalViolation):
             register_question(
@@ -680,7 +942,8 @@ class TradeConfirmationTests(unittest.TestCase):
             self.assertFalse(self.store.approval_exists(p.digest))
             out.seek(0)
             out.truncate(0)
-            with patch("sys.stdin", io.StringIO(json.dumps(self._dialog(question)))):
+            ctx = self._interpreted(p, self._dialog(question), intent="authorize")
+            with patch("sys.stdin", io.StringIO(json.dumps(ctx))):
                 self.assertEqual(
                     main(["confirm", "--digest", p.digest, "--reply-context", "--format", "json"]),
                     0,

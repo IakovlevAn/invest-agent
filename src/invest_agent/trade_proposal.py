@@ -848,12 +848,11 @@ class CodexConfirmationGate:
         else:
             if user_message is None:
                 raise ApprovalViolation("missing confirmation")
+            question_path = self._store.root / "questions" / f"{digest}.json"
+            if question_path.exists() or question_path.is_symlink():
+                raise ApprovalViolation("registered trade questions require live reply context")
             normalized_message = validate_semantic_confirmation(user_message)
             _validate_semantic_scope(normalized_message, proposal)
-            if _COORDINATED_INSTRUCTION.fullmatch(normalized_message):
-                from invest_agent.trade_dialog import verify_direction_context
-
-                verify_direction_context(self._store, proposal, now)
             evidence = _confirmation_evidence_digest(user_message)
             mode = "CODEX_SEMANTIC"
         approval_expires = min(
@@ -906,25 +905,11 @@ def proposal_as_dict(proposal: ProposalBundle) -> dict[str, Any]:
     return payload
 
 
+# Standalone CLI only, never for a registered chat question.
 # Acknowledgements can surround an explicit instruction, but cannot replace it.
 # Only a single trade clause is allowed. The complete message is checked for
 # vetoes first, and the original, unmodified text remains the receipt evidence.
 _ASSENT = r"(?:я )?(?:согласовываю|подтверждаю|одобряю)"
-# An explicit imperative may accompany an instruction to repair the interface.
-# Consume the entire sentence, never search it for an affirmative fragment.
-# Unrecognised objects, arbitrary comments, modified terms and additional
-# trade instructions must not be interpreted as a correction to the parser.
-_REPAIR = (
-    r"(?:исправь|поправь|правь|доработай|почини)"
-    r"(?: (?:код|интерфейс|парсер|подтверждение|ошибку))?"
-)
-_IMPERATIVE = r"(?:покупай|купи|закупай|закупи|докупай|докупи|продавай|продай)"
-_ADDRESS = r"(?:пожалуйста|уже|наконец-то|ты (?:уже )?(?:достал|утомил|задолбал|заебал)а?)"
-_COORDINATED_INSTRUCTION = re.compile(
-    rf"(?:(?:да|давай|пожалуйста)[, ]+)?"
-    rf"(?:{_REPAIR} и {_IMPERATIVE}|{_IMPERATIVE} и {_REPAIR})"
-    rf"(?:[, .!]+{_ADDRESS})?"
-)
 _ACTION = (
     r"(?:купи|покупай|покупаем|докупи|докупай|докупаем|закупи|закупай|закупаем|"
     r"продай|продавай|продаем|перевыставляй|давай (?:покупать|закупать|продавать))"
@@ -960,8 +945,6 @@ def validate_semantic_confirmation(user_message: str) -> str:
         normalized,
     ):
         raise ApprovalViolation("text contradicts or qualifies the trade confirmation")
-    if _COORDINATED_INSTRUCTION.fullmatch(normalized.rstrip(".!")):
-        return normalized.rstrip(".!")
     # A separate request about confirmation wording is never itself an approval.
     clauses = [
         line

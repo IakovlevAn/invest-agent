@@ -102,28 +102,24 @@ Never infer a new sale instruction from market or credit evidence.
   (ISIN, units, limit prices) and explicitly authorizes its purchase, that is
   sufficient: prepare, verify, bind the authorization and execute without asking
   for the same authorization again. Approval of analysis alone is insufficient.
-- The user does not need to type the digest. Accept a separate semantic
-  confirmation only when it unambiguously authorizes the displayed trades,
-  for example “подтверждаю выставление предложенных заявок” or “покупаем
-  предложенные активы”. Codex must bind it internally to the single active digest,
-  run `confirm`, and then `execute` that same digest only.
-- One explicit reply is enough for the single unchanged list just shown.
-  “Закупай”, “да, согласовываю, покупай”, “согласовываю покупку” authorize
-  only buys. “Продавай”, “да, согласовываю, продай”, “согласен на продажу”
-  authorize only sales. No password phrase or second human confirmation.
-  Preserve the entire original message. Never extract a positive fragment.
-  A request to simplify the wording alone never authorizes a trade.
+- Interpret the entire reply in context. One unambiguous authorization of the
+  single unchanged list just shown is sufficient, whatever the wording. A
+  directional reply applies only to that side. Preserve every line, including
+  corrections or vetoes. Never extract a positive fragment.
+  Never infer trade approval from an isolated acknowledgement, a question
+  about the trade, an alternative, a condition on the order or agreement
+  with an analysis or code change.
+- Register the exact question before display. For all direct replies, use the
+  live adjacent turns and the contextual assessment in the project skill.
+  Run `review-reply`, then `confirm --reply-context` only for an unambiguous
+  authorization of all terms. Never fall back to the standalone text parser.
+  Only a valid receipt permits `execute` for that same digest. Never ask the
+  owner to type an identifier, repeat a formula or approve a technical step.
 - If a clear reply fails to parse, diagnose the error, check the exact original
   text offline and reuse it only within the still-valid unchanged instruction.
   Check existing receipts and the execution journal before asking again. Never
   renew a deadline, replay an expired instruction or approve a new list with
   an old message. Report expiration, cancellation or broker restrictions as such.
-- For a direct reply to one actionable trade question in the same Codex chat,
-  a short affirmative such as “ок” or “да” is sufficient. Register that
-  question with `trade-question` before showing the terms. Use the actual
-  adjacent turns via `confirm --reply-context` as described in the project skill.
-  Never infer trade approval from an isolated acknowledgement, a question,
-  an alternative, a condition or agreement with an analysis or code change.
 - Before submission, recheck current cash, BCS catalogue, live quote/book responses
   and the session. BCS dateTime is the last market update; track response receipt
   separately. Never use a previous-day book or expired response as current.
